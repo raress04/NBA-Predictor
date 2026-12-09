@@ -67,8 +67,17 @@ class TestPrepareYesterday(unittest.TestCase):
         # Unit tests never reach the NBA API or the real nba_data.db
         self._backfill = patch("etl.prepare_analyze.backfill_recent_box_scores", return_value=[])
         self._backfill.start()
+        # R30 check (09.12): these tests opened the real databases. 2026-10-24 is a real live
+        # date, so ML shadow grading read and could write the real bet_tracker.db, and the
+        # game check read the real nba_data.db. Point both away from the real files.
+        self._nba_db = patch("etl.prepare_analyze.NBA_DB", os.path.join(self.test_dir, "nba_data.db"))
+        self._nba_db.start()
+        self._ml_resolve = patch("ml.shadow_logger.resolve_ml_shadow_picks", return_value=0)
+        self._ml_resolve.start()
 
     def tearDown(self):
+        self._ml_resolve.stop()
+        self._nba_db.stop()
         self._backfill.stop()
         shutil.rmtree(self.test_dir, ignore_errors=True)
 

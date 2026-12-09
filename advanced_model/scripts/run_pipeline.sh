@@ -25,6 +25,15 @@ mkdir -p "${LOG_BASE}/injuries"
 # Every problem becomes one "[ALERT ERROR|WARN] source: ..." line, also kept in
 # logs/scheduled/alerts_<slate>.log. The night ends with NIGHT STATUS: OK | DEGRADED | FAILED,
 # and a Windows pop-up when it is not OK.
+
+# ── R30: two chances a night (scheduled task: 18:00 first try, 21:00 second) ──
+# Only with PIPELINE_SKIP_IF_DONE=1, which the scheduled task sets: a start does nothing
+# when an earlier run of tonight's slate already worked (utils/run_alerts.done_tonight).
+# Manual runs always run.
+if [ "${PIPELINE_SKIP_IF_DONE:-0}" = "1" ] && python3 -m utils.run_alerts --already-done; then
+    exit 0
+fi
+
 python3 -m utils.run_alerts --start
 
 alert() {   # alert LEVEL SOURCE MESSAGE...
@@ -60,6 +69,12 @@ if [ $PREP_RC -ne 0 ]; then
 else
     echo "[Stage] Yesterday preparation complete."
 fi
+echo ""
+
+# ── R30: game days that got no predictions (PC off at 21:00) ──
+# After grading, which fills the last 7 days of box scores. One WARN per missed date,
+# reported once (utils/missed_nights.py). Read-only; a crash is a WARN.
+run_step missed_nights python3 -m utils.missed_nights
 echo ""
 
 # ── T3 (2026-11-06): store the official injury report every day ──
