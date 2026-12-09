@@ -228,15 +228,32 @@ def csv_name_to_db_name(csv_name: str) -> str:
     return _DB_NAME_MAP.get(normalized, csv_name)  # fallback to CSV name if no match
 
 
+def roster_file():
+    '''
+    W8: (path, kind) of the roster the simulations read tonight.
+    ROSTER_SOURCE 'espn' -> newest saved ESPN day (database/cache/rosters/) on or before the
+    slate, at most ROSTER_MAX_AGE_DAYS old, kind 'espn'; otherwise the hand-kept
+    rosters.csv, kind 'csv'. Same rule in every worker process (read from disk).
+    '''
+    if getattr(settings, 'ROSTER_SOURCE', 'csv') == 'espn':
+        from etl.espn_rosters import resolve_roster_file
+        path, kind, _ = resolve_roster_file(CURRENT_GAME_DATE, hand_csv=ROSTER_CSV,
+                                            max_age_days=getattr(settings, 'ROSTER_MAX_AGE_DAYS', 7))
+        return path, kind
+    return ROSTER_CSV, 'csv'
+
+
 def get_active_roster(team_id: int) -> set:
     '''
-    Reads the active roster from the local rosters.csv file.
+    Reads the active roster: the hand-kept rosters.csv or, with ROSTER_SOURCE 'espn', the
+    saved ESPN rosters (W8, roster_file()).
     CSV format: Team, Player, Position
     Maps numeric team_id to team name for lookup.
     Returns DB-formatted names (with diacriticals) for downstream matching.
     '''
-    if not os.path.isfile(ROSTER_CSV):
-        print(f"[-] Roster file not found: {ROSTER_CSV}")
+    path, kind = roster_file()
+    if not os.path.isfile(path):
+        print(f"[-] Roster file not found: {path}")
         print(f"    Please create database/rosters.csv with columns: Team,Player,Position")
         return set()
 
@@ -246,21 +263,23 @@ def get_active_roster(team_id: int) -> set:
         return set()
 
     try:
-        df = pd.read_csv(ROSTER_CSV)
+        df = pd.read_csv(path)
         df.columns = [c.strip().lower() for c in df.columns]
 
         if 'team' not in df.columns or 'player' not in df.columns:
-            print(f"[-] rosters.csv must have 'Team' and 'Player' columns.")
+            print(f"[-] {os.path.basename(path)} must have 'Team' and 'Player' columns.")
             print(f"    Found columns: {list(df.columns)}")
             return set()
 
         team_df = df[df['team'].str.strip() == team_name]
         csv_names = team_df['player'].dropna().str.strip().tolist()
+        if kind == 'espn':
+            return set(csv_names)   # saved in box-score spelling already (etl/espn_rosters.py)
         # Convert CSV names to DB names (handles diacriticals)
         db_names = set(csv_name_to_db_name(n) for n in csv_names)
         return db_names
     except Exception as e:
-        print(f"[-] Error reading roster CSV for team {team_id} ({team_name}): {e}")
+        print(f"[-] Error reading roster file {path} for team {team_id} ({team_name}): {e}")
         return set()
 
 
@@ -1963,6 +1982,17 @@ def generate_todays_projections(target_date: str = None):
     if len(games) < len(all_game_odds):
         alert('WARN', 'live_ingestion', f"{len(all_game_odds) - len(games)} ESPN game(s) matched no NBA team "
                                         f"-> not simulated")
+
+    # ── W8: today's ESPN rosters, saved before the workers start (they read the file) ──
+    try:
+        from etl.espn_rosters import prepare_rosters
+        prepare_rosters(CURRENT_GAME_DATE, TEAM_ID_TO_NAME.values(),
+                        source=getattr(settings, 'ROSTER_SOURCE', 'csv'), hand_csv=ROSTER_CSV,
+                        max_age_days=getattr(settings, 'ROSTER_MAX_AGE_DAYS', 7))
+    except Exception as e:
+        print(f"[!] Roster step failed: {e}")
+        alert('WARN', 'rosters', f"roster step crashed ({e}) -> simulations read "
+                                 f"{os.path.basename(roster_file()[0])}")
 
     # ── STEP 0b: Fetch Odds API event IDs for player prop lookups ────
     odds_api_events = {}

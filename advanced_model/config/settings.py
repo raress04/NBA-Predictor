@@ -231,6 +231,17 @@ SYNERGY_CACHE_DIR = os.environ.get(
     os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'database', 'cache', 'synergy'))
 SYNERGY_CACHE_MAX_AGE_H = 24
 
+# ── W8: rosters (Plans/W8_ROSTERS_AUDIT.md, etl/espn_rosters.py) ──
+# Every live run saves ESPN's 30 rosters as database/cache/rosters/rosters_<slate>.csv and
+# prints what changed. Which roster the simulations read:
+#   espn : the newest saved ESPN day, at most ROSTER_MAX_AGE_DAYS old; else the hand CSV
+#          (live default since 10.12, owner approved)
+#   csv  : the hand-kept database/rosters.csv (old behaviour; ESPN still saved for comparison)
+ROSTER_SOURCE = os.environ.get('ROSTER_SOURCE', 'espn').strip().lower()
+if ROSTER_SOURCE not in ('csv', 'espn'):
+    raise ValueError(f"ROSTER_SOURCE must be 'csv' or 'espn', got {ROSTER_SOURCE!r}")
+ROSTER_MAX_AGE_DAYS = 7
+
 # ── Step 4: pick filters on cal_prob (Plans/STEP4_GATES_AUDIT.md) ──
 #   raw   : today's gate chain (default)
 #   step4 : bet a prop only if cal_prob beats break-even by the fitted margin, plus the
