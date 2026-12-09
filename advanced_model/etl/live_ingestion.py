@@ -885,12 +885,15 @@ def _write_step4_shadow(rows, game_date):
         print(f"[-] Step 4 shadow log failed: {e}")
 
 
-def _warm_synergy():
+def _warm_synergy(game_date=None, as_of=None):
     """Step 4 P0: load the Synergy tables once (disk cache) before the worker pool starts,
-    so the workers share them instead of each calling stats.nba.com. Never fatal."""
+    so the workers share them instead of each calling stats.nba.com. Never fatal.
+    W6: the game date's season (live) or dated snapshots on or before as_of (backtest)."""
     try:
-        from simulator.context_builder import warm_synergy_cache
-        warm_synergy_cache()
+        from simulator.context_builder import warm_synergy_cache, league_avg_rating
+        warm_synergy_cache(game_date=game_date, as_of=as_of)
+        print(f"[+] League average rating: {league_avg_rating(as_of):.1f} per 100 possessions "
+              f"(last 300 regular-season team-games{' before ' + as_of if as_of else ''}; was a fixed 112)")
     except Exception as e:
         print(f"[-] Synergy warm-up failed (workers will try themselves): {e}")
 
@@ -952,7 +955,7 @@ def process_hist_game(game, target_date, injured_normalized, n_sims: int = 5000,
             for hp in home_lineup:
                 try:
                     matrix = get_player_stats_matrix(hp, limit=15, before_date=target_date, current_team_id=home_team['teamId'])
-                    modifier = compute_matchup_multiplier(hp, away_team_full)
+                    modifier = compute_matchup_multiplier(hp, away_team_full, as_of=target_date)
                     if modifier != 1.0:
                         print(f"  [Synergy] {hp} vs {away_team_full}: {modifier:.3f}x Offense Modifier")
                     matrix['fg2_pct'] *= modifier
@@ -965,7 +968,7 @@ def process_hist_game(game, target_date, injured_normalized, n_sims: int = 5000,
             for ap in away_lineup:
                 try:
                     matrix = get_player_stats_matrix(ap, limit=15, before_date=target_date, current_team_id=away_team['teamId'])
-                    modifier = compute_matchup_multiplier(ap, home_team_full)
+                    modifier = compute_matchup_multiplier(ap, home_team_full, as_of=target_date)
                     if modifier != 1.0:
                         print(f"  [Synergy] {ap} vs {home_team_full}: {modifier:.3f}x Offense Modifier")
                     matrix['fg2_pct'] *= modifier
@@ -1238,7 +1241,7 @@ def generate_historical_projections(target_date: str):
         print(f"        {g['awayTeam']['teamTricode']} @ {g['homeTeam']['teamTricode']}")
 
 
-    _warm_synergy()
+    _warm_synergy(as_of=target_date)
     print("\n[+] Commencing Parallel Historical Simulations...")
     with ProcessPoolExecutor(max_workers=os.cpu_count()) as executor:
         futures = [executor.submit(process_hist_game, game, target_date, injured_normalized) for game in games]
@@ -1272,6 +1275,7 @@ def process_live_game(game, odds_available, all_game_odds, odds_api_events, inju
         'score_dists': None,
         'prop_dists': {},
         'player_minutes': {},
+        'matchup_rows': [],
         'event_id': None,
         'home_team_full': None,
         'away_team_full': None,
@@ -1338,7 +1342,7 @@ def process_live_game(game, odds_available, all_game_odds, odds_api_events, inju
             for hp in home_lineup:
                 try:
                     matrix = get_player_stats_matrix(hp, limit=15, current_team_id=home_team['teamId'])
-                    modifier = compute_matchup_multiplier(hp, away_team_full)
+                    modifier = _live_matchup(hp, away_team_full, 'home', payload)
                     if modifier != 1.0:
                         print(f"  [Synergy] {hp} vs {away_team_full}: {modifier:.3f}x Offense Modifier")
                     matrix['fg2_pct'] *= modifier
@@ -1352,7 +1356,7 @@ def process_live_game(game, odds_available, all_game_odds, odds_api_events, inju
             for ap in away_lineup:
                 try:
                     matrix = get_player_stats_matrix(ap, limit=15, current_team_id=away_team['teamId'])
-                    modifier = compute_matchup_multiplier(ap, home_team_full)
+                    modifier = _live_matchup(ap, home_team_full, 'away', payload)
                     if modifier != 1.0:
                         print(f"  [Synergy] {ap} vs {home_team_full}: {modifier:.3f}x Offense Modifier")
                     matrix['fg2_pct'] *= modifier
@@ -1376,6 +1380,12 @@ def process_live_game(game, odds_available, all_game_odds, odds_api_events, inju
             # ── Team Efficiency Ratings ──────────────────────────
             home_eff = get_team_efficiency(home_team['teamId'])
             away_eff = get_team_efficiency(away_team['teamId'])
+            # W6 log: the team defensive multiplier also scales these shooters (double count, logged)
+            for _row in payload.get('matchup_rows', []):
+                _eff = away_eff if _row['side'] == 'home' else home_eff
+                _row['team_def_mult'] = round(_eff.get('def_multiplier', 1.0), 4)
+                _row['opp_def_rtg'] = round(_eff.get('def_rtg', 0.0) or 0.0, 2)
+                _row['league_rtg'] = round(_eff.get('league_rtg', 0.0) or 0.0, 2)
             
             home_reb_eff = get_team_rebound_efficiency(home_team['teamId'])
             away_reb_eff = get_team_rebound_efficiency(away_team['teamId'])
@@ -1707,6 +1717,59 @@ def process_live_game(game, odds_available, all_game_odds, odds_api_events, inju
             
     return payload
 
+# ── W6: this season's matchup data, with the old value logged next to it ──
+
+MATCHUP_LOG_FIELDS = ['game_date', 'player', 'opponent', 'side', 'season', 'mult', 'raw',
+                      'old_mult', 'with_defender', 'w_team', 'tracked', 'clipped',
+                      'team_def_mult', 'opp_def_rtg', 'league_rtg']
+
+
+def _live_matchup(player, opponent_full, side, payload):
+    """W6: matchup multiplier from this season's Synergy (blended under 15 games), and a
+    log row next to the pre-W6 value (last season, team only). Returns the multiplier."""
+    from simulator.context_builder import matchup_details, previous_season, season_of
+    try:
+        det = matchup_details(player, opponent_full, game_date=CURRENT_GAME_DATE)
+        old = matchup_details(player, opponent_full, season=previous_season(season_of(CURRENT_GAME_DATE)))
+    except Exception as e:   # never lose a game over the matchup layer
+        print(f"[ALERT WARN] matchup: {player} vs {opponent_full} failed ({e}) -> neutral 1.0")
+        return 1.0
+    payload.setdefault('matchup_rows', []).append({
+        'game_date': CURRENT_GAME_DATE, 'player': player, 'opponent': opponent_full, 'side': side,
+        'season': det['season'], 'mult': round(det['mult'], 4), 'raw': round(det['raw'], 4),
+        'old_mult': round(old['mult'], 4), 'with_defender': round(det['with_defender'], 4),
+        'w_team': det['w_team'], 'tracked': round(det['tracked'], 3),
+        'clipped': int(abs(det['raw'] - det['mult']) > 1e-9),
+    })
+    return det['mult']
+
+
+def write_matchup_log(rows, game_date, base_dir=None):
+    """W6: logs/<month>/matchup/matchup_<date>.csv, one row per simulated player. The
+    latest run of a slate is the record (W1), so the file is rewritten. Never raises."""
+    if not rows:
+        return None
+    import csv
+    try:
+        month = datetime.strptime(game_date, '%Y-%m-%d').strftime('%B').lower()
+        folder = os.path.join(base_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                              'logs', month, 'matchup')
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f'matchup_{game_date}.csv')
+        with open(path, 'w', newline='', encoding='utf-8') as f:
+            w = csv.DictWriter(f, fieldnames=MATCHUP_LOG_FIELDS, extrasaction='ignore')
+            w.writeheader()
+            w.writerows(rows)
+        changed = sum(1 for r in rows if abs(r['mult'] - r['old_mult']) > 1e-9)
+        clipped = sum(r.get('clipped', 0) for r in rows)
+        print(f"[MATCHUP] {len(rows)} players: season {rows[0]['season']}, {changed} changed vs last season, "
+              f"{clipped} clipped -> {path}")
+        return path
+    except Exception as e:
+        alert('WARN', 'matchup_log', f"matchup log not written ({e}) -> predictions unaffected")
+        return None
+
+
 # ── W2: loud, non-fatal checks for the unattended run (utils/run_alerts.py) ──
 
 def read_odds_credits():
@@ -1923,10 +1986,11 @@ def generate_todays_projections(target_date: str = None):
 
 
     # Run in parallel
-    _warm_synergy()
+    _warm_synergy(game_date=CURRENT_GAME_DATE)
     ensure_rerun_schema()   # W1: columns exist before the workers write projections
     print("\n[+] Commencing Parallel Matchup Simulations...")
     props_statuses = []   # W2: (matchup, props_status, http_status) per game
+    matchup_rows = []     # W6: per player, new vs old matchup multiplier
     with ProcessPoolExecutor(max_workers=os.cpu_count()) as executor:
         futures = [executor.submit(process_live_game, game, odds_available, all_game_odds, odds_api_events, injured_normalized) for game in games]
         
@@ -1955,6 +2019,7 @@ def generate_todays_projections(target_date: str = None):
                         
                 for p, dist in res['prop_dists'].items():
                     all_prop_distributions[p] = dist
+                matchup_rows.extend(res.get('matchup_rows', []))
                 for p, min_data in res['player_minutes'].items():
                     all_player_minutes[p] = min_data
             except Exception as e:
@@ -1964,6 +2029,8 @@ def generate_todays_projections(target_date: str = None):
 
 
     conn.close()
+
+    write_matchup_log(matchup_rows, CURRENT_GAME_DATE)
 
     # W2: how many games got props, and the credits left — one clear line each
     print("")

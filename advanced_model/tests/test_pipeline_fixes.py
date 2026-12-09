@@ -144,6 +144,9 @@ class TestSynergyCache(unittest.TestCase):
     def setUp(self):
         from simulator import context_builder as cb
         self.cb = cb
+        # W6: a completed season's table is final and never refreshed, so the refresh
+        # tests use the current season
+        self.KW = dict(self.KW, season=cb.season_of())
         self.tmp = tempfile.TemporaryDirectory()
         cb._synergy_failed_tables = 0
         _FakeSynergy.calls = 0

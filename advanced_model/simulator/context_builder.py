@@ -3,6 +3,7 @@ context_builder.py
 Merges matrix_builder.py and synergy_tracker.py
 """
 
+import functools
 import sqlite3
 import pandas as pd
 import numpy as np
@@ -300,6 +301,41 @@ def get_team_pace(team_id: int, limit: int = 15, before_date: str = None) -> flo
     return df['possessions'].mean()
 
 
+LEAGUE_RTG_FALLBACK = 112.0
+LEAGUE_RTG_TEAM_GAMES = 300   # ~150 games, about 10 days of a full schedule
+
+
+@functools.lru_cache(maxsize=64)
+def league_avg_rating(before_date: str = None) -> float:
+    """W6: league average points per 100 possessions over the last LEAGUE_RTG_TEAM_GAMES
+    regular-season team-games before `before_date` (all games when None), from our box
+    scores. Same formula and same averaging (mean of per-game ratings) as the team
+    ratings in get_team_efficiency, so the two are comparable. Early in October the
+    window reaches back into last season by itself. Falls back to 112 with < 50 rows."""
+    date_filter = "AND game_date < ?" if before_date else ""
+    params = ([before_date] if before_date else []) + [LEAGUE_RTG_TEAM_GAMES]
+    query = f'''
+    SELECT SUM(pts) AS pts, SUM(fga) + 0.44 * SUM(fta) + SUM(tov) - SUM(oreb) AS poss
+    FROM box_scores
+    WHERE substr(game_id, 1, 3) = '002' AND minutes IS NOT NULL AND minutes != '0:00'
+    {date_filter}
+    GROUP BY game_id, team_id
+    ORDER BY MAX(game_date) DESC
+    LIMIT ?
+    '''
+    try:
+        conn = get_connection()
+        rows = conn.execute(query, params).fetchall()
+        conn.close()
+    except Exception as e:
+        print(f"[-] League average rating not computed ({e}); using {LEAGUE_RTG_FALLBACK}")
+        return LEAGUE_RTG_FALLBACK
+    ratings = [100.0 * pts / poss for pts, poss in rows if pts is not None and poss and poss > 0]
+    if len(ratings) < 50:
+        return LEAGUE_RTG_FALLBACK
+    return float(sum(ratings) / len(ratings))
+
+
 def get_team_efficiency(team_id: int, limit: int = 15, before_date: str = None) -> dict:
     conn = get_connection()
     df_filter = "AND game_date < ?" if before_date else ""
@@ -363,9 +399,9 @@ def get_team_efficiency(team_id: int, limit: int = 15, before_date: str = None) 
     def_df['def_rtg'] = (def_df['pts_allowed'] / def_df['poss']) * 100
     team_def_rtg = def_df['def_rtg'].mean()
     
-    # League average is approximately 112 pts per 100 possessions
-    LEAGUE_AVG_RTG = 112.0
-    
+    # W6: league average computed from our box scores (was a fixed 112.0)
+    LEAGUE_AVG_RTG = league_avg_rating(before_date)
+
     raw_off = team_off_rtg / LEAGUE_AVG_RTG if LEAGUE_AVG_RTG > 0 else 1.0
     raw_def = team_def_rtg / LEAGUE_AVG_RTG if LEAGUE_AVG_RTG > 0 else 1.0
     
@@ -375,6 +411,7 @@ def get_team_efficiency(team_id: int, limit: int = 15, before_date: str = None) 
     result['def_multiplier'] = max(0.93, min(1.07, raw_def))
     result['off_rtg'] = team_off_rtg
     result['def_rtg'] = team_def_rtg
+    result['league_rtg'] = LEAGUE_AVG_RTG
     
     return result
 
@@ -561,15 +598,91 @@ def _synergy_cache_path(**kwargs):
     return os.path.join(settings.SYNERGY_CACHE_DIR, f"{key}.pkl")
 
 
-def _fetch_synergy(label, sleep=None, **kwargs):
+# ── W6 (2026-12-09, Plans/W6_MATCHUP_SEASON_AUDIT.md): the game date's season ──────
+# Synergy used to be read for the fixed season '2025-26' all of 2026-27. Now: the season
+# of the game date, blended with last season while a team/player has fewer than
+# BLEND_FULL_GAMES games. Synergy only serves season-to-date totals, so backtests and
+# replays read a dated snapshot taken on or before the game date, or last season only.
+BLEND_FULL_GAMES = 15
+
+
+def season_of(date_str=None) -> str:
+    """NBA season ('2026-27') of a 'YYYY-MM-DD' date; default: today's US-Eastern slate.
+    October-December belong to the season starting that year, January-September to the
+    one that started the year before."""
+    if not date_str:
+        from utils.slate_date import slate_date
+        date_str = slate_date()
+    year, month = int(str(date_str)[:4]), int(str(date_str)[5:7])
+    start = year if month >= 10 else year - 1
+    return f"{start}-{str(start + 1)[2:]}"
+
+
+def previous_season(season: str) -> str:
+    start = int(season[:4]) - 1
+    return f"{start}-{str(start + 1)[2:]}"
+
+
+def _snapshot_root() -> str:
+    return os.path.join(settings.SYNERGY_CACHE_DIR, 'snapshots')
+
+
+def _save_snapshot(path, df, day) -> None:
+    """Keep the first copy of a current-season table seen on `day` (slate date), so later
+    replays of that date can use what was known then. Never raises."""
+    dest = os.path.join(_snapshot_root(), day, os.path.basename(path))
+    if os.path.exists(dest):
+        return
+    try:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        tmp = f"{dest}.{os.getpid()}.tmp"
+        df.to_pickle(tmp)
+        os.replace(tmp, dest)
+    except Exception as e:
+        print(f"[-] Synergy snapshot not saved ({os.path.basename(dest)}): {e}")
+
+
+def _load_snapshot(key_file, season, as_of):
+    """Newest snapshot of `key_file` taken on or before `as_of` within `season`, or None."""
+    root = _snapshot_root()
+    if not os.path.isdir(root):
+        return None
+    days = sorted(d for d in os.listdir(root)
+                  if len(d) == 10 and d <= as_of and season_of(d) == season
+                  and os.path.exists(os.path.join(root, d, key_file)))
+    if not days:
+        return None
+    try:
+        return pd.read_pickle(os.path.join(root, days[-1], key_file))
+    except Exception as e:
+        print(f"[-] Synergy snapshot unreadable ({days[-1]}/{key_file}): {e}")
+        return None
+
+
+def _fetch_synergy(label, sleep=None, as_of=None, **kwargs):
     """One SynergyPlayTypes table, through the disk cache (settings.SYNERGY_CACHE, P0 of
     Plans/STEP4_GATES_AUDIT.md). A fresh cached file is used as is; otherwise the API is
     called (with retries) and a good result is saved. If the API fails, an older cached
-    file is used before giving up. Returns the DataFrame or None."""
+    file is used before giving up. Returns the DataFrame or None.
+
+    W6: `as_of` (backtests/replays) reads the newest dated snapshot on or before that date
+    for its own season, never the live table (season-to-date totals would leak later
+    games); None when there is no such snapshot. A completed season's table is final, so
+    its cached copy is used whatever its age. A current-season table is also snapshotted
+    under today's slate date."""
+    season = kwargs.get('season')
+    path = _synergy_cache_path(**kwargs)
+    if as_of and season == season_of(as_of):
+        return _load_snapshot(os.path.basename(path), season, as_of)
     mode = getattr(settings, 'SYNERGY_CACHE', 'off')
     if mode == 'off':
         return _fetch_synergy_api(label, sleep=sleep, **kwargs)
-    path = _synergy_cache_path(**kwargs)
+    today = None
+    current = False
+    if season:
+        from utils.slate_date import slate_date
+        today = slate_date()
+        current = season >= season_of(today)
     cached = None
     if os.path.exists(path):
         age_h = (time.time() - os.path.getmtime(path)) / 3600.0
@@ -577,7 +690,10 @@ def _fetch_synergy(label, sleep=None, **kwargs):
             cached = pd.read_pickle(path)
         except Exception as e:
             print(f"[-] Synergy cache unreadable ({os.path.basename(path)}): {e}")
-        if cached is not None and (mode == 'frozen' or age_h < settings.SYNERGY_CACHE_MAX_AGE_H):
+        if cached is not None and (mode == 'frozen' or (season and not current)
+                                   or age_h < settings.SYNERGY_CACHE_MAX_AGE_H):
+            if current and mode == 'daily':
+                _save_snapshot(path, cached, today)
             return cached
     df = _fetch_synergy_api(label, sleep=sleep, **kwargs)
     if df is not None:
@@ -588,6 +704,8 @@ def _fetch_synergy(label, sleep=None, **kwargs):
             os.replace(tmp, path)          # atomic: parallel workers never read half a file
         except Exception as e:
             print(f"[-] Synergy cache not saved ({os.path.basename(path)}): {e}")
+        if current and mode == 'daily':
+            _save_snapshot(path, df, today)
         return df
     if cached is not None:
         print(f"[SYNERGY FALLBACK] {label}: API failed, using the cached copy from "
@@ -596,12 +714,17 @@ def _fetch_synergy(label, sleep=None, **kwargs):
     return None
 
 
-def warm_synergy_cache(season='2025-26'):
+def warm_synergy_cache(game_date=None, as_of=None):
     """Load the Synergy tables once in the parent process, before the worker pool starts,
-    so the workers read the same files instead of each calling the API."""
-    get_league_defensive_data(season)
-    get_league_offensive_data(season)
-    get_player_defensive_data(season)
+    so the workers read the same files instead of each calling the API.
+    W6: the game date's season (or as_of's, for replays) and the season before it."""
+    season = season_of(as_of or game_date)
+    for s, a in ((season, as_of), (previous_season(season), None)):
+        get_league_defensive_data(s, a)
+        get_league_offensive_data(s, a)
+        get_player_defensive_data(s, a)
+    print(f"[+] Synergy season: {season} (blended with {previous_season(season)} under "
+          f"{BLEND_FULL_GAMES} games){' as of ' + as_of if as_of else ''}")
 
 
 def _fetch_synergy_api(label, sleep=None, **kwargs):
@@ -636,35 +759,43 @@ def _fetch_synergy_api(label, sleep=None, **kwargs):
 
 
 # Cache defensive and league average stats to avoid slow redundant API calls during simulations
-@lru_cache(maxsize=1)
-def get_league_defensive_data(season='2025-26'):
-    play_types = ['Isolation', 'PRBallHandler', 'Spotup', 'Transition', 'Handoff']
+SYNERGY_PLAY_TYPES = ['Isolation', 'PRBallHandler', 'Spotup', 'Transition', 'Handoff']
+DEFENDER_MIN_POSS = 50     # W6: total possessions (per game x games), not per game
+
+
+@lru_cache(maxsize=8)
+def get_league_defensive_data(season=None, as_of=None):
+    """Team defence by play type: ({team: {play_type: PPP, '_GP': games}}, {play_type: league PPP})."""
+    season = season or season_of()
+    play_types = SYNERGY_PLAY_TYPES
     team_defense = {}
     league_averages = {}
     fell_back = []
 
-    print("[+] Caching NBA Synergy Defensive Play Types...")
+    print(f"[+] Caching NBA Synergy Defensive Play Types ({season})...")
     for pt in play_types:
         try:
-            df = _fetch_synergy(f"team defense {pt}", player_or_team_abbreviation='T',
+            df = _fetch_synergy(f"team defense {pt}", as_of=as_of, player_or_team_abbreviation='T',
                                 play_type_nullable=pt, type_grouping_nullable='defensive',
                                 season=season)
             if df is None:
-                raise RuntimeError("no data after retries")
+                raise RuntimeError("no data after retries" if not as_of else f"no snapshot on or before {as_of}")
 
             # PPP (Points Per Possession) is our primary defensive metric
             df = df.dropna(subset=['PPP'])
-            
+
             league_avg_ppp = df['PPP'].mean()
             league_averages[pt] = league_avg_ppp
-            
+
             # Map Team Name -> PPP for easy lookup
             for _, row in df.iterrows():
                 team_name = row['TEAM_NAME']
                 if team_name not in team_defense:
                     team_defense[team_name] = {}
                 team_defense[team_name][pt] = row['PPP']
-                
+                if 'GP' in row and pd.notna(row['GP']):
+                    team_defense[team_name]['_GP'] = max(team_defense[team_name].get('_GP', 0), row['GP'])
+
         except Exception as e:
             print(f"[-] Error tracking Synergy for {pt}: {e}")
             league_averages[pt] = 0.95 # Generic baseline if API fails
@@ -675,20 +806,21 @@ def get_league_defensive_data(season='2025-26'):
               f"matchup multiplier skips them ({len(play_types) - len(fell_back)}/{len(play_types)} play types loaded).")
     return team_defense, league_averages
 
-@lru_cache(maxsize=1)
-def get_league_offensive_data(season='2025-26'):
-    play_types = ['Isolation', 'PRBallHandler', 'Spotup', 'Transition', 'Handoff']
+@lru_cache(maxsize=8)
+def get_league_offensive_data(season=None, as_of=None):
+    season = season or season_of()
+    play_types = SYNERGY_PLAY_TYPES
     league_offense = {}
     fell_back = []
 
-    print("[+] Caching NBA Synergy Offensive Play Types (League-wide)...")
+    print(f"[+] Caching NBA Synergy Offensive Play Types (League-wide, {season})...")
     for pt in play_types:
         try:
-            df = _fetch_synergy(f"player offense {pt}", player_or_team_abbreviation='P',
+            df = _fetch_synergy(f"player offense {pt}", as_of=as_of, player_or_team_abbreviation='P',
                                 play_type_nullable=pt, type_grouping_nullable='offensive',
                                 season=season)
             if df is None:
-                raise RuntimeError("no data after retries")
+                raise RuntimeError("no data after retries" if not as_of else f"no snapshot on or before {as_of}")
             league_offense[pt] = df
         except Exception as e:
             print(f"[-] Error caching {pt} offense: {e}")
@@ -702,31 +834,33 @@ def get_league_offensive_data(season='2025-26'):
 
 
 # ── Enhancement 7: Individual Defender Tracking ──────────────────
-@lru_cache(maxsize=1)
-def get_player_defensive_data(season='2025-26'):
+@lru_cache(maxsize=8)
+def get_player_defensive_data(season=None, as_of=None):
     """
     Fetches individual player defensive PPP per play type.
-    Returns: {player_name: {play_type: PPP}}
-    This allows matching specific defenders (e.g., Kawhi on Luka)
-    instead of just team-level averages.
+    Returns: {player_name|team_name: {play_type: PPP}}
+    W6: the old filter kept players with POSS >= 20, but POSS is per game (max ~12), so it
+    kept nobody. Now total possessions (POSS x GP) >= DEFENDER_MIN_POSS.
     """
+    season = season or season_of()
     play_types = ['Isolation', 'PRBallHandler', 'Spotup']  # Focus on most impactful
     player_defense = {}
     fell_back = []
 
-    print("[+] Caching NBA Synergy Individual Defensive Data...")
+    print(f"[+] Caching NBA Synergy Individual Defensive Data ({season})...")
     for pt in play_types:
         try:
-            df = _fetch_synergy(f"player defense {pt}", player_or_team_abbreviation='P',
+            df = _fetch_synergy(f"player defense {pt}", as_of=as_of, player_or_team_abbreviation='P',
                                 play_type_nullable=pt, type_grouping_nullable='defensive',
                                 season=season)
             if df is None:
-                raise RuntimeError("no data after retries")
+                raise RuntimeError("no data after retries" if not as_of else f"no snapshot on or before {as_of}")
 
             df = df.dropna(subset=['PPP'])
-            # Only keep players with enough possessions to be meaningful
+            # Only keep players with enough possessions to be meaningful (season totals)
             if 'POSS' in df.columns:
-                df = df[df['POSS'] >= 20]
+                total = df['POSS'] * (df['GP'] if 'GP' in df.columns else 1)
+                df = df[total >= DEFENDER_MIN_POSS]
 
             for _, row in df.iterrows():
                 pname = row.get('PLAYER_NAME', '')
@@ -765,83 +899,141 @@ def _get_best_defender_ppp(opponent_team_name, play_type, player_defense):
 
 
 TEAM_WEIGHT = settings.TEAM_WEIGHT     # Weight for team-level defense
-PLAYER_WEIGHT = settings.PLAYER_WEIGHT  # Weight for individual defender
+PLAYER_WEIGHT = settings.PLAYER_WEIGHT  # Weight for individual defender (W6: 0.0, logged only)
+MATCHUP_CLIP = (0.80, 1.25)
+_LOG_TEAM_W, _LOG_PLAYER_W = 0.70, 0.30   # the old 70/30 blend, kept for the log column only
 
-@lru_cache(maxsize=500)
-def compute_matchup_multiplier(player_name, opponent_team_name, season='2025-26'):
-    '''
-    Returns a float multiplier (e.g., 0.92 for a tough defensive matchup, 1.08 for a weak one)
-    Calculated by matching the player's offensive play-type payload against the opponent's 
-    specific defensive PPP in those identical play sets.
 
-    Enhancement 7: Also checks individual player defensive data for the opponent team.
-    When a specific elite defender is identified, blends 70% team + 30% individual.
-    '''
-    team_defense, league_averages = get_league_defensive_data(season)
-    league_offense = get_league_offensive_data(season)
-    player_defense = get_player_defensive_data(season)
-    
-    if opponent_team_name not in team_defense:
-        return 1.0 # Cannot calculate, neutral multiplier
-        
-    play_types = ['Isolation', 'PRBallHandler', 'Spotup', 'Transition', 'Handoff']
-    player_payload = {}
-    
+def _blend_weight(games) -> float:
+    """Weight on this season: games / BLEND_FULL_GAMES, capped at 1 (0 when unknown)."""
     try:
-        # Fetch the player's offensive volume in these play types from cached league data
-        for pt in play_types:
-            res = league_offense.get(pt, pd.DataFrame())
-            
-            if res.empty:
-                player_payload[pt] = 0.0
+        g = float(games)
+    except (TypeError, ValueError):
+        return 0.0
+    if g != g:   # NaN
+        return 0.0
+    return max(0.0, min(1.0, g / BLEND_FULL_GAMES))
+
+
+def _player_share(league_offense, pt, player_name):
+    """(POSS_PCT, GP) of a player in one play type, or (None, None)."""
+    res = league_offense.get(pt, pd.DataFrame())
+    if res is None or res.empty or 'PLAYER_NAME' not in res.columns:
+        return None, None
+    hit = res[res['PLAYER_NAME'].str.lower() == player_name.lower()]
+    if hit.empty:
+        return None, None
+    row = hit.iloc[0]
+    return float(row['POSS_PCT']), row.get('GP')
+
+
+def _team_mult(team_defense, league_averages, team, pt):
+    """(opponent PPP / league PPP, games) for one play type, or (None, None)."""
+    td = team_defense.get(team)
+    avg = league_averages.get(pt)
+    if not td or pt not in td or not avg or avg <= 0:
+        return None, None
+    return td[pt] / avg, td.get('_GP')
+
+
+def _mix(cur, old, w):
+    """Blend this season (cur, weight w) with last season (old); either may be missing."""
+    if cur is None:
+        return old
+    if old is None or w >= 1.0:
+        return cur
+    return w * cur + (1.0 - w) * old
+
+
+@lru_cache(maxsize=4000)
+def matchup_details(player_name, opponent_team_name, season=None, game_date=None, as_of=None):
+    '''
+    Matchup multiplier for one shooter against one opponent, with the parts behind it.
+    For each play type: the opponent's PPP allowed / league PPP, weighted by how often the
+    player uses that play type; clipped to MATCHUP_CLIP. It scales his 2P% and 3P%.
+
+    W6: `season` given = that season only, no blend (the pre-W6 behaviour when it is
+    '2025-26'). Otherwise the season of `as_of or game_date`, blended with the season
+    before while the team/player has fewer than BLEND_FULL_GAMES games. `as_of` (replays)
+    reads dated snapshots only (see _fetch_synergy).
+    Returns {'mult', 'raw', 'team_only', 'with_defender', 'season', 'w_team', 'tracked'}.
+    '''
+    neutral = {'mult': 1.0, 'raw': 1.0, 'team_only': 1.0, 'with_defender': 1.0,
+               'season': season, 'w_team': None, 'tracked': 0.0}
+    if season:
+        cur_season, prev = season, None
+    else:
+        cur_season = season_of(as_of or game_date)
+        prev = previous_season(cur_season)
+    neutral['season'] = cur_season
+
+    cur_def, cur_avg = get_league_defensive_data(cur_season, as_of)
+    cur_off = get_league_offensive_data(cur_season, as_of)
+    cur_pdef = get_player_defensive_data(cur_season, as_of)
+    if prev:
+        old_def, old_avg = get_league_defensive_data(prev, None)
+        old_off = get_league_offensive_data(prev, None)
+    else:
+        old_def, old_avg, old_off = {}, {}, {}
+
+    if opponent_team_name not in cur_def and opponent_team_name not in old_def:
+        return neutral  # Cannot calculate, neutral multiplier
+
+    total = total_team = total_def = 0.0
+    tracked = 0.0
+    w_team_seen = None
+    try:
+        for pt in SYNERGY_PLAY_TYPES:
+            f_cur, gp_cur = _player_share(cur_off, pt, player_name)
+            f_old, _ = _player_share(old_off, pt, player_name) if prev else (None, None)
+            freq = _mix(f_cur, f_old, _blend_weight(gp_cur) if prev else 1.0)
+            if not freq or freq <= 0:
                 continue
-                
-            target_player = res[res['PLAYER_NAME'].str.lower() == player_name.lower()]
-            if not target_player.empty:
-                # Store the percentage of their offensive possessions this play type makes up
-                poss_pct = target_player.iloc[0]['POSS_PCT']
-                player_payload[pt] = poss_pct
+            m_cur, gp_team = _team_mult(cur_def, cur_avg, opponent_team_name, pt)
+            m_old, _ = _team_mult(old_def, old_avg, opponent_team_name, pt) if prev else (None, None)
+            w_team = _blend_weight(gp_team) if prev else 1.0
+            team_mult = _mix(m_cur, m_old, w_team)
+            if team_mult is None:
+                continue
+            if m_cur is not None:
+                w_team_seen = w_team
+
+            defender_ppp = _get_best_defender_ppp(opponent_team_name, pt, cur_pdef)
+            avg = cur_avg.get(pt)
+            if defender_ppp is not None and avg and avg > 0:
+                player_mult = defender_ppp / avg
+                logged = _LOG_TEAM_W * team_mult + _LOG_PLAYER_W * player_mult
+                weights = TEAM_WEIGHT + PLAYER_WEIGHT
+                used = ((TEAM_WEIGHT * team_mult + PLAYER_WEIGHT * player_mult) / weights
+                        if PLAYER_WEIGHT > 0 and weights > 0 else team_mult)
             else:
-                player_payload[pt] = 0.0
-                
-        if sum(player_payload.values()) == 0:
-            return 1.0
-            
+                logged = used = team_mult
+
+            total += used * freq
+            total_team += team_mult * freq
+            total_def += logged * freq
+            tracked += freq
     except Exception as e:
         print(f"[-] Error fetching Offensive Synergy for {player_name}: {e}")
-        return 1.0
+        return neutral
 
-    # Calculate the Weighted Multiplier
-    total_multiplier = 0.0
-    total_tracked_freq = 0.0
-    
-    for pt, freq in player_payload.items():
-        if freq > 0 and pt in team_defense[opponent_team_name] and pt in league_averages:
-            team_ppp = team_defense[opponent_team_name][pt]
-            avg_ppp = league_averages[pt]
-            
-            # Team-level multiplier
-            team_mult = team_ppp / avg_ppp if avg_ppp > 0 else 1.0
+    if tracked <= 0:
+        return neutral
+    # Normalize back up to 1.0 for untracked play types (putbacks, cuts, etc.) and cap
+    raw = total / tracked
+    clip = lambda v: float(np.clip(v, *MATCHUP_CLIP))
+    return {'mult': clip(raw), 'raw': float(raw), 'team_only': clip(total_team / tracked),
+            'with_defender': clip(total_def / tracked), 'season': cur_season,
+            'w_team': w_team_seen, 'tracked': float(tracked)}
 
-            # Individual defender multiplier (Enhancement 7)
-            defender_ppp = _get_best_defender_ppp(opponent_team_name, pt, player_defense)
-            if defender_ppp is not None and avg_ppp > 0:
-                player_mult = defender_ppp / avg_ppp
-                # Blend team + individual
-                pt_multiplier = (team_mult * TEAM_WEIGHT) + (player_mult * PLAYER_WEIGHT)
-            else:
-                pt_multiplier = team_mult
-            
-            total_multiplier += (pt_multiplier * freq)
-            total_tracked_freq += freq
-            
-    # Normalize back up to 1.0 for untracked play types (putbacks, cuts, etc.)
-    if total_tracked_freq > 0:
-        weighted_modifier = total_multiplier / total_tracked_freq
-        # Cap the modifier to prevent extreme edge cases from breaking math
-        return float(np.clip(weighted_modifier, 0.80, 1.25))
-    else:
-        return 1.0
+
+def compute_matchup_multiplier(player_name, opponent_team_name, season=None, game_date=None, as_of=None):
+    '''
+    Returns a float multiplier (e.g., 0.92 for a tough defensive matchup, 1.08 for a weak one)
+    Calculated by matching the player's offensive play-type payload against the opponent's
+    specific defensive PPP in those identical play sets. See matchup_details (W6).
+    '''
+    return matchup_details(player_name, opponent_team_name, season, game_date, as_of)['mult']
 
 if __name__ == '__main__':
     # Test Jayson Tatum vs a good defense (Thunder) vs bad defense

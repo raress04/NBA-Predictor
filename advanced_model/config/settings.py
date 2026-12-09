@@ -144,7 +144,11 @@ BANKROLL_HARD_CAP = 0.01         # Max 1% of bankroll per parlay
 
 # ── Synergy Matchup Weighting ────────────────────────────────────
 TEAM_WEIGHT = 0.70    # Weight for team-level defense in matchup multiplier
-PLAYER_WEIGHT = 0.30  # Weight for individual defender in matchup multiplier
+# W6 (2026-12-09): 0.0. The defender part never ran before W6 (its filter kept nobody), and
+# "the opponent's lowest PPP" mostly picks a lucky small sample (council, Plans/council/).
+# The defender-blended value is still computed and logged (matchup CSV, 'with_defender').
+# Weights are normalised, so with 0.0 the multiplier is team-only.
+PLAYER_WEIGHT = 0.0   # Weight for individual defender in matchup multiplier
 
 # ── Back-to-Back Fatigue Adjustments ─────────────────────────────
 # LEGACY REFERENCE, UNUSED since Step 2 (2026-11-06). These were never applied in
