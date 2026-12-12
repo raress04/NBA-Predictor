@@ -3,9 +3,11 @@ Safe incremental backfill for 2026-27 season box scores.
 Does NOT wipe existing data. Only appends new season rows.
 Skips game_ids already present in the DB.
 
-NOTE: Preseason games (before Oct 20, 2026) are included in the DB but
-filtered out by live_ingestion.py at query time via REGULAR_SEASON_STARTS.
-Do not manually delete preseason rows — they are harmless and the filter handles them.
+NOTE: Preseason games (game id 001, before Oct 20, 2026) are included in the DB. Only
+some readers leave them out: get_expected_lineup (by the regular-season start date),
+evaluate_returning_player and league_avg_rating. The form windows leave them out (and
+All-Star 003 and Cup-final 006 games) only when settings.FORM_GAME_FILTER is 'on' (W7).
+Do not delete preseason rows.
 """
 import sys
 sys.stdout.reconfigure(encoding='utf-8')

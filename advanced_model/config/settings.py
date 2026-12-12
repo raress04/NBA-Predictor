@@ -242,6 +242,19 @@ if ROSTER_SOURCE not in ('csv', 'espn'):
     raise ValueError(f"ROSTER_SOURCE must be 'csv' or 'espn', got {ROSTER_SOURCE!r}")
 ROSTER_MAX_AGE_DAYS = 7
 
+# ── W7: only competitive games in the form windows (Plans/SIMULATION_FIX_PLAN.md step 1) ──
+# The last-15-game windows (player form, team pace, efficiency, rebounds, roles, usage) and
+# the hit-rate windows:
+#   off : old behaviour, every game in box_scores counts (preseason 001, All-Star 003,
+#         NBA Cup final 006 included)
+#   on  : only the game types in FORM_GAME_TYPES count; the window reaches further back
+FORM_GAME_FILTER = os.environ.get('FORM_GAME_FILTER', 'off').strip().lower()
+if FORM_GAME_FILTER not in ('off', 'on'):
+    raise ValueError(f"FORM_GAME_FILTER must be 'off' or 'on', got {FORM_GAME_FILTER!r}")
+# 002 regular season, 004 playoffs, 005 play-in. The Cup final (006) is left out, like in
+# official season stats.
+FORM_GAME_TYPES = ('002', '004', '005')
+
 # ── Step 4: pick filters on cal_prob (Plans/STEP4_GATES_AUDIT.md) ──
 #   raw   : today's gate chain (default)
 #   step4 : bet a prop only if cal_prob beats break-even by the fitted margin, plus the

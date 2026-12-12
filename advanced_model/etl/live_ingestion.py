@@ -624,27 +624,29 @@ def apply_b2b_fatigue(player_matrix: dict) -> dict:
 
 # ── Dynamic Injury Matrix ──────────────────────────────────────────
 def get_team_player_roles(team_id: int, conn, before_date: str = None) -> dict:
+    from simulator.context_builder import form_games_sql
+    gf = form_games_sql()   # W7: competitive games only (switch, default off)
     # Step 2 leak fix: with before_date (backtest), only games before it, in its season.
     if before_date:
-        query = '''
+        query = f'''
         SELECT player_name, pts, fga, minutes
         FROM box_scores
         WHERE team_id = ? AND minutes IS NOT NULL AND minutes != '0:00'
         AND season = ?
         AND game_id IN (
-            SELECT DISTINCT game_id FROM box_scores WHERE team_id = ? AND game_date < ?
+            SELECT DISTINCT game_id FROM box_scores WHERE team_id = ? AND game_date < ?{gf}
             ORDER BY game_date DESC LIMIT 15
         )
         '''
         df = pd.read_sql_query(query, conn, params=(team_id, season_of(before_date), team_id, before_date[:10]))
     else:
-        query = '''
+        query = f'''
         SELECT player_name, pts, fga, minutes
         FROM box_scores
         WHERE team_id = ? AND minutes IS NOT NULL AND minutes != '0:00'
         AND season = (SELECT MAX(season) FROM box_scores)
         AND game_id IN (
-            SELECT DISTINCT game_id FROM box_scores WHERE team_id = ?
+            SELECT DISTINCT game_id FROM box_scores WHERE team_id = ?{gf}
             ORDER BY game_date DESC LIMIT 15
         )
         '''
@@ -784,14 +786,16 @@ def get_team_historical_usage(team_id: int, conn, limit: int = 15, before_date: 
     no rosters.csv filter (that file is TODAY's roster); players are those who played
     for this team in those games.
     '''
+    from simulator.context_builder import form_games_sql
+    gf = form_games_sql()   # W7: competitive games only (switch, default off)
     if before_date:
-        df = pd.read_sql_query('''
+        df = pd.read_sql_query(f'''
         SELECT player_name, AVG(fga) as avg_fga
         FROM box_scores
         WHERE team_id = ? AND minutes IS NOT NULL AND minutes != '0:00'
         AND season = ?
         AND game_id IN (
-            SELECT DISTINCT game_id FROM box_scores WHERE team_id = ? AND game_date < ?
+            SELECT DISTINCT game_id FROM box_scores WHERE team_id = ? AND game_date < ?{gf}
             ORDER BY game_date DESC LIMIT ?
         )
         GROUP BY player_name
@@ -800,14 +804,14 @@ def get_team_historical_usage(team_id: int, conn, limit: int = 15, before_date: 
 
     # Get current roster to filter
     current_roster = get_active_roster(team_id)
-    
-    query = '''
+
+    query = f'''
     SELECT player_name, AVG(fga) as avg_fga
     FROM box_scores
     WHERE team_id = ? AND minutes IS NOT NULL AND minutes != '0:00'
     AND season = (SELECT MAX(season) FROM box_scores)
     AND game_id IN (
-        SELECT DISTINCT game_id FROM box_scores WHERE team_id = ?
+        SELECT DISTINCT game_id FROM box_scores WHERE team_id = ?{gf}
         ORDER BY game_date DESC LIMIT ?
     )
     GROUP BY player_name
@@ -1836,6 +1840,59 @@ def write_scoreboard_file(rows, errors, game_date, base_dir=None):
         return None
 
 
+FORM_TYPE_NAMES = {'001': 'preseason', '003': 'All-Star', '006': 'Cup final'}
+
+
+def form_window_report(players, team_ids, game_date, limit=15, db_path=None):
+    """W7: how many of tonight's simulated players and teams have games outside
+    settings.FORM_GAME_TYPES among their last `limit` games, counted on the old (unfiltered)
+    windows: player rows since 2024-25 with minutes (before the trade filter), team games
+    in the last year. Prints one [FORM] line (scheduled log only). Read-only; never raises.
+    Returns the counts."""
+    try:
+        keep = set(getattr(settings, 'FORM_GAME_TYPES', ('002', '004', '005')))
+        mode = getattr(settings, 'FORM_GAME_FILTER', 'off')
+        names, teams = sorted(set(players)), sorted({int(t) for t in team_ids})
+        since = (datetime.strptime(game_date[:10], '%Y-%m-%d') - timedelta(days=365)).strftime('%Y-%m-%d')
+        conn = sqlite3.connect(f"file:{db_path or DB_PATH}?mode=ro", uri=True)
+        try:
+            p_rows = conn.execute(
+                f"SELECT player_name, game_id, game_date FROM box_scores WHERE player_name IN "
+                f"({','.join('?' * len(names))}) AND minutes IS NOT NULL AND minutes != '0:00' "
+                f"AND season >= '2024-25' AND game_date < ?", (*names, game_date[:10])).fetchall() if names else []
+            t_rows = conn.execute(
+                f"SELECT team_id, game_id, MAX(game_date) FROM box_scores WHERE game_date >= ? "
+                f"AND game_date < ? AND team_id IN ({','.join('?' * len(teams))}) GROUP BY team_id, game_id",
+                (since, game_date[:10], *teams)).fetchall() if teams else []
+        finally:
+            conn.close()
+
+        def windows(rows):
+            by = {}
+            for key, gid, d in rows:
+                by.setdefault(key, []).append((str(d), str(gid)))
+            return {k: [g for _, g in sorted(v, reverse=True)[:limit]] for k, v in by.items()}
+
+        counts = {}
+        p_hit = 0
+        for gids in windows(p_rows).values():
+            bad = [g[:3] for g in gids if g[:3] not in keep]
+            p_hit += bool(bad)
+            for t in bad:
+                counts[t] = counts.get(t, 0) + 1
+        t_hit = sum(1 for gids in windows(t_rows).values() if any(g[:3] not in keep for g in gids))
+        kinds = ', '.join(f"{FORM_TYPE_NAMES.get(t, t)} {n}" for t, n in sorted(counts.items())) or 'none'
+        action = 'filtered' if mode == 'on' else 'still counted (switch off)'
+        print(f"[FORM] W7 filter {mode}: {p_hit} of {len(names)} simulated players and {t_hit} of "
+              f"{len(teams)} teams have non-competitive games in their last {limit} "
+              f"(player-games: {kinds}) -> {action}")
+        return {'players': p_hit, 'teams': t_hit, 'player_games': counts, 'mode': mode}
+    except Exception as e:
+        alert('WARN', 'form_windows', f"count of non-competitive window games failed ({e}) "
+                                      f"-> predictions unaffected")
+        return None
+
+
 # ── W2: loud, non-fatal checks for the unattended run (utils/run_alerts.py) ──
 
 def read_odds_credits():
@@ -2114,6 +2171,9 @@ def generate_todays_projections(target_date: str = None):
 
     write_matchup_log(matchup_rows, CURRENT_GAME_DATE)
     write_scoreboard_file(scoreboard_rows, scoreboard_errors, CURRENT_GAME_DATE)
+    form_window_report({r['player'] for r in scoreboard_rows if r.get('kind') == 'PLAYER'},
+                       [g[side]['teamId'] for g in games for side in ('homeTeam', 'awayTeam')],
+                       CURRENT_GAME_DATE)
 
     # W2: how many games got props, and the credits left — one clear line each
     print("")
@@ -2281,6 +2341,7 @@ class TeeLogger:
             "[SYNERGY COLLAPSE]",
             "[PARLAY EXCLUDED]",
             "[SCOREBOARD]",       # R5: scheduled log only, so the predicts file is unchanged
+            "[FORM]",             # W7: same
         ]
 
     def write(self, message):

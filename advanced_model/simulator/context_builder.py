@@ -75,6 +75,20 @@ def get_connection():
     return sqlite3.connect(DB_PATH)
 
 
+def form_games_sql(column: str = 'game_id') -> str:
+    """W7 (Plans/SIMULATION_FIX_PLAN.md step 1): SQL condition that keeps only the game
+    types in settings.FORM_GAME_TYPES in a form window, e.g.
+    " AND substr(game_id, 1, 3) IN ('002', '004', '005')". Empty when FORM_GAME_FILTER is
+    'off' (old behaviour). Read at call time; goes inside the window query, before its LIMIT,
+    so a filtered window reaches further back instead of holding fewer games."""
+    if getattr(settings, 'FORM_GAME_FILTER', 'off') != 'on':
+        return ''
+    types = tuple(getattr(settings, 'FORM_GAME_TYPES', ()))
+    if not types or not all(isinstance(t, str) and len(t) == 3 and t.isdigit() for t in types):
+        raise ValueError(f"FORM_GAME_TYPES must be 3-digit game-id prefixes, got {types!r}")
+    return f" AND substr({column}, 1, 3) IN ({', '.join(repr(t) for t in types)})"
+
+
 def get_player_stats_matrix(player_name: str, limit: int = 82, before_date: str = None,
                              current_team_id: int = None) -> dict:
     '''
@@ -84,14 +98,16 @@ def get_player_stats_matrix(player_name: str, limit: int = 82, before_date: str 
     conn = get_connection()
     
     date_filter = "AND game_date < ?" if before_date else ""
+    form_sql = form_games_sql()       # W7: competitive games only (switch, default off)
+    date_filter += form_sql
     params = [player_name]
     if before_date: params.append(before_date)
     params.append(limit)
 
     # Phase 1: Try current + previous season (2024-25 onwards) for fresh data
     query = f'''
-    SELECT 
-        fgm, fga, fg3m, fg3a, ftm, fta, 
+    SELECT
+        fgm, fga, fg3m, fg3a, ftm, fta,
         oreb, dreb, ast, stl, blk, tov, pts, minutes,
         team_id, game_date
     FROM box_scores
@@ -116,7 +132,14 @@ def get_player_stats_matrix(player_name: str, limit: int = 82, before_date: str 
         LIMIT ?
         '''
         df = pd.read_sql_query(query_fallback, conn, params=params)
-    
+
+    # W7: a player with no competitive game at all (a rookie in October has only preseason
+    # games) keeps the old, unfiltered window instead of dropping out of the simulation
+    form_fallback = False
+    if df.empty and form_sql:
+        df = pd.read_sql_query(query_fallback.replace(form_sql, ''), conn, params=params)
+        form_fallback = not df.empty
+
     conn.close()
 
     if df.empty:
@@ -264,6 +287,8 @@ def get_player_stats_matrix(player_name: str, limit: int = 82, before_date: str 
     # Store metadata for downstream usage rate adjustment
     matrix['_n_games']           = n_games
     matrix['_high_uncertainty']  = high_uncertainty
+    if form_fallback:
+        matrix['_form_fallback'] = True   # W7: no competitive game, old window used
 
     return matrix
 
@@ -274,12 +299,13 @@ def get_team_pace(team_id: int, limit: int = 15, before_date: str = None) -> flo
     '''
     conn = get_connection()
     date_filter = "AND game_date < ?" if before_date else ""
+    date_filter += form_games_sql()   # W7: competitive games only (switch, default off)
     params = [team_id]
     if before_date: params.append(before_date)
     params.append(limit)
 
     query = f'''
-    SELECT 
+    SELECT
         game_id,
         SUM(fga) as fga,
         SUM(fta) as fta,
@@ -339,6 +365,7 @@ def league_avg_rating(before_date: str = None) -> float:
 def get_team_efficiency(team_id: int, limit: int = 15, before_date: str = None) -> dict:
     conn = get_connection()
     df_filter = "AND game_date < ?" if before_date else ""
+    df_filter += form_games_sql()   # W7: competitive games only (switch, default off)
     params = [team_id]
     if before_date: params.append(before_date)
     params.append(limit)
@@ -419,6 +446,7 @@ def get_team_efficiency(team_id: int, limit: int = 15, before_date: str = None) 
 def get_team_rebound_efficiency(team_id: int, limit: int = 15, before_date: str = None) -> dict:
     conn = get_connection()
     df_filter = "AND game_date < ?" if before_date else ""
+    df_filter += form_games_sql()   # W7: competitive games only (switch, default off)
     
     query = f'''
     SELECT 
@@ -497,12 +525,14 @@ def get_player_historical_hit_rates(player_name: str, lines: dict, limit: int = 
         season_sql, season_params = "season = (SELECT MAX(season) FROM box_scores)", []
         fb_sql, fb_params = "season >= '2023-24'", []
 
+    gf = form_games_sql()   # W7: competitive games only (switch, default off)
+
     def _fetch(lim):
         q = f'''
         SELECT pts, reb, ast, oreb + dreb as total_reb
         FROM box_scores
         WHERE player_name = ? AND minutes IS NOT NULL AND minutes != '0:00'
-        AND {season_sql}
+        AND {season_sql}{gf}
         ORDER BY game_date DESC
         LIMIT ?
         '''
@@ -513,7 +543,7 @@ def get_player_historical_hit_rates(player_name: str, lines: dict, limit: int = 
             SELECT pts, reb, ast, oreb + dreb as total_reb
             FROM box_scores
             WHERE player_name = ? AND minutes IS NOT NULL AND minutes != '0:00'
-            AND {fb_sql}
+            AND {fb_sql}{gf}
             ORDER BY game_date DESC
             LIMIT ?
             '''
