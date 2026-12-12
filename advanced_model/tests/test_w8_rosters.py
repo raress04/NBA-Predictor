@@ -321,7 +321,7 @@ def test_live_run_calls_roster_step_before_the_workers():
     with open(os.path.join(MODEL_DIR, 'etl', 'live_ingestion.py'), encoding='utf-8') as f:
         src = f.read()
     body = src[src.index('def generate_todays_projections'):]
-    assert body.index('prepare_rosters(') < body.index('ProcessPoolExecutor(')
+    assert body.index('prepare_rosters(') < body.index('worker_pool()')   # R33: the pool helper
 
 
 def test_default_source_is_espn_live_since_owner_ok():

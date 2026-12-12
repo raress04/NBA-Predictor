@@ -1840,6 +1840,25 @@ def write_scoreboard_file(rows, errors, game_date, base_dir=None):
         return None
 
 
+def _init_worker(game_date):
+    """R33: pool workers start fresh (Python 3.14 starts them with 'forkserver'), import this
+    module themselves and so would take today's US-Eastern date, not the slate date the
+    main program set (for example with --date). The pool calls this in every worker first."""
+    global CURRENT_GAME_DATE
+    CURRENT_GAME_DATE = game_date
+
+
+def _worker_date():
+    """R33: the slate date a worker uses (for the test)."""
+    return CURRENT_GAME_DATE
+
+
+def worker_pool(max_workers=None):
+    """R33: the worker pool of the live run; every worker gets the main program's slate date."""
+    return ProcessPoolExecutor(max_workers=max_workers or os.cpu_count(),
+                               initializer=_init_worker, initargs=(CURRENT_GAME_DATE,))
+
+
 FORM_TYPE_NAMES = {'001': 'preseason', '003': 'All-Star', '006': 'Cup final'}
 
 
@@ -2127,7 +2146,7 @@ def generate_todays_projections(target_date: str = None):
     matchup_rows = []     # W6: per player, new vs old matchup multiplier
     scoreboard_rows = []  # R5: sim summary per player, team and game (ml/sim_scoreboard.py)
     scoreboard_errors = []
-    with ProcessPoolExecutor(max_workers=os.cpu_count()) as executor:
+    with worker_pool() as executor:   # R33: workers get the slate date
         futures = [executor.submit(process_live_game, game, odds_available, all_game_odds, odds_api_events, injured_normalized) for game in games]
         
         for future in as_completed(futures):
