@@ -255,6 +255,17 @@ if FORM_GAME_FILTER not in ('off', 'on'):
 # official season stats.
 FORM_GAME_TYPES = ('002', '004', '005')
 
+# ── R35: who counts as "missing" in the injury matrix (Plans/R35_INJURY_MATRIX_AUDIT.md) ──
+# The missing list feeds the synergy-collapse rule (3+ stars or starters missing -> no picks)
+# and the fitted shooting adjustment. Live runs only; replays keep the old rule.
+#   off : old behaviour, every player with 4+ of the team's last 15 games who is not in
+#         tonight's lineup (traded, waived and healthy bench players included)
+#   on  : only players on tonight's roster who are on tonight's injury list
+#         (live default from the Dec 13 run, owner approved 13.12)
+INJURY_MATRIX_FILTER = os.environ.get('INJURY_MATRIX_FILTER', 'on').strip().lower()
+if INJURY_MATRIX_FILTER not in ('off', 'on'):
+    raise ValueError(f"INJURY_MATRIX_FILTER must be 'off' or 'on', got {INJURY_MATRIX_FILTER!r}")
+
 # ── Step 4: pick filters on cal_prob (Plans/STEP4_GATES_AUDIT.md) ──
 #   raw   : today's gate chain (default)
 #   step4 : bet a prop only if cal_prob beats break-even by the fitted margin, plus the

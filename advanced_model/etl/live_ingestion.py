@@ -694,20 +694,57 @@ def _engine_penalties():
     return _ENGINE_PENALTIES_CACHE['params']
 
 
+def missing_player_filter(candidates: list, team_id: int, team_tricode: str,
+                          injured_normalized: dict) -> list:
+    '''
+    R35 (switch INJURY_MATRIX_FILTER, live runs only). The old missing list holds every
+    player with 4+ of the team's last 15 games who is not in tonight's lineup, so traded,
+    waived and healthy bench players count like injured ones. With the switch 'on' a
+    player stays on the list only if he is on tonight's roster (the file the lineup uses)
+    and on tonight's injury list (the list that keeps him out of the lineup).
+    Prints the players the filter drops ('off': would drop). Returns the list to use.
+    '''
+    if not candidates:
+        return candidates
+    mode = getattr(settings, 'INJURY_MATRIX_FILTER', 'off')
+    roster = get_active_roster(team_id)
+    if not roster:
+        print(f"  [INJURY MATRIX] {team_tricode} R35: no roster for tonight -> old missing rule")
+        return candidates
+    from etl.injury_scraper import _normalize
+    on_roster = {_normalize(p) for p in roster}
+    kept, dropped = [], []
+    for p in candidates:
+        if _normalize(p) not in on_roster:
+            dropped.append(f"{p} (not on tonight's roster)")
+        elif not is_player_injured(p, injured_normalized or {}):
+            dropped.append(f"{p} (not on the injury list)")
+        else:
+            kept.append(p)
+    if dropped:
+        verb = "not counted as missing" if mode == 'on' else "would not count as missing (switch off)"
+        print(f"  [INJURY MATRIX] {team_tricode} R35 filter {mode}: {verb}: {', '.join(dropped)}")
+    return kept if mode == 'on' else candidates
+
+
 def apply_dynamic_injury_matrix(team_matrix: dict, team_id: int, team_tricode: str, conn,
-                                before_date: str = None):
+                                before_date: str = None, injured_normalized: dict = None):
     '''
     Calculates the Current Roster Rating penalties based on active roster.
     If Stars/Starters are missing, penalizes the team's efficiency natively in the matrix.
     If 3+ Starters are missing, triggers Synergy Collapse.
     before_date: backtest target date (Step 2 leak fix); None in live.
+    injured_normalized: tonight's injury list (live only); with it, R35's filter decides
+    who counts as missing (missing_player_filter, switch INJURY_MATRIX_FILTER).
     '''
     roles = get_team_player_roles(team_id, conn, before_date=before_date)
     if not roles: return False
-    
+
     active_names = set(team_matrix.keys())
     missing_names = [p for p in roles.keys() if p not in active_names and roles[p]['games'] >= 4]
-    
+    if before_date is None and injured_normalized is not None:
+        missing_names = missing_player_filter(missing_names, team_id, team_tricode, injured_normalized)
+
     sorted_by_pts = sorted(roles.keys(), key=lambda x: roles[x]['avg_pts'], reverse=True)
     top_2_scorers = set(sorted_by_pts[:2])
     
@@ -1429,8 +1466,11 @@ def process_live_game(game, odds_available, all_game_odds, odds_api_events, inju
             away_reb_eff = get_team_rebound_efficiency(away_team['teamId'])
             
             # ── Module 2: Dynamic Injury Matrix ──────────────────
-            home_collapse = apply_dynamic_injury_matrix(home_matrix, home_team['teamId'], home_team['teamTricode'], conn)
-            away_collapse = apply_dynamic_injury_matrix(away_matrix, away_team['teamId'], away_team['teamTricode'], conn)
+            # R35: tonight's injury list decides who counts as missing (switch, default off)
+            home_collapse = apply_dynamic_injury_matrix(home_matrix, home_team['teamId'], home_team['teamTricode'], conn,
+                                                        injured_normalized=injured_normalized)
+            away_collapse = apply_dynamic_injury_matrix(away_matrix, away_team['teamId'], away_team['teamTricode'], conn,
+                                                        injured_normalized=injured_normalized)
             
             print(f"  ⚡ [TEAM RATINGS] {home_team['teamTricode']}: OffRtg {home_eff.get('off_rtg', 112):.1f} | DefRtg {home_eff.get('def_rtg', 112):.1f} | OREB% {home_reb_eff['oreb_pct']*100:.1f} DREB% {home_reb_eff['dreb_pct']*100:.1f}")
             print(f"  ⚡ [TEAM RATINGS] {away_team['teamTricode']}: OffRtg {away_eff.get('off_rtg', 112):.1f} | DefRtg {away_eff.get('def_rtg', 112):.1f} | OREB% {away_reb_eff['oreb_pct']*100:.1f} DREB% {away_reb_eff['dreb_pct']*100:.1f}")
