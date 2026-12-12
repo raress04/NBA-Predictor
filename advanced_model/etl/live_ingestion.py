@@ -1167,6 +1167,19 @@ def process_hist_game(game, target_date, injured_normalized, n_sims: int = 5000,
                         print(f"  {p:20} -> {median_pts} PTS, {median_reb} REB, {median_ast} AST{props_str}{_uncertain_tag}")
                 print("")
 
+            # R5: the same scoreboard rows as the live path, for the W10 replay (no file here)
+            try:
+                from ml.sim_scoreboard import sim_rows
+                payload['scoreboard_rows'] = sim_rows(
+                    matchup_str, home_team['teamTricode'], away_team['teamTricode'],
+                    home_scores_list, away_scores_list, prop_tracker,
+                    {**{p: home_team['teamTricode'] for p in home_matrix},
+                     **{p: away_team['teamTricode'] for p in away_matrix}},
+                    minutes={p: m.get('min_mean') for p, m in {**home_matrix, **away_matrix}.items()},
+                    props=game_props)
+            except Exception as _sb_e:
+                payload['scoreboard_error'] = f"{matchup_str}: {_sb_e}"
+
 
         finally:
             conn.close()
@@ -1301,6 +1314,8 @@ def process_live_game(game, odds_available, all_game_odds, odds_api_events, inju
         'excluded': False,
         'props_status': 'not reached (game failed before the props fetch)',
         'props_http_status': None,
+        'scoreboard_rows': [],     # R5: sim summary rows (ml/sim_scoreboard.py)
+        'scoreboard_error': None,
     }
 
     with contextlib.redirect_stdout(output_buffer), contextlib.redirect_stderr(output_buffer):
@@ -1674,6 +1689,25 @@ def process_live_game(game, odds_available, all_game_odds, odds_api_events, inju
                         print(f"  {p:20} -> {median_pts} PTS, {median_reb} REB, {median_ast} AST{props_str}{_uncertain_tag}")
                 print("")
 
+            # ── R5 scoreboard (ml/sim_scoreboard.py): mean, median, p10, p90 and P(over) per
+            # player, team score and game total, for the nightly sim file. Made after every
+            # projection is printed; it prints nothing and draws no random numbers, so the
+            # game log and the projections stay the same. A failure only costs the rows.
+            try:
+                from ml.sim_scoreboard import sim_rows
+                _sb_total = None
+                if event_id and event_id in all_game_odds:
+                    _sb_total = (all_game_odds[event_id].get('totals') or {}).get('total')
+                payload['scoreboard_rows'] = sim_rows(
+                    matchup_str, home_team['teamTricode'], away_team['teamTricode'],
+                    home_scores_list, away_scores_list, prop_tracker,
+                    {**{p: home_team['teamTricode'] for p in home_matrix},
+                     **{p: away_team['teamTricode'] for p in away_matrix}},
+                    minutes={p: m.get('min_mean') for p, m in {**home_matrix, **away_matrix}.items()},
+                    props=game_props, total_line=_sb_total)
+            except Exception as _sb_e:
+                payload['scoreboard_error'] = f"{matchup_str}: {_sb_e}"
+
             # ── Issue 3 Fix: Skip unstable games from parlay pool ──────
             # If either team has a synergy collapse (3+ missing starters), the game is too
             # unpredictable for parlay inclusion. Projections are still displayed above.
@@ -1786,6 +1820,19 @@ def write_matchup_log(rows, game_date, base_dir=None):
         return path
     except Exception as e:
         alert('WARN', 'matchup_log', f"matchup log not written ({e}) -> predictions unaffected")
+        return None
+
+
+def write_scoreboard_file(rows, errors, game_date, base_dir=None):
+    """R5: logs/<month>/scoreboard/sim_<date>.csv (ml/sim_scoreboard.py), one WARN per game
+    whose rows failed in the worker. Never raises."""
+    try:
+        from ml.sim_scoreboard import write_sim_file
+        for err in errors:
+            alert('WARN', 'scoreboard', f"no sim rows for {str(err)[:200]} -> predictions unaffected")
+        return write_sim_file(rows, game_date, base_dir)
+    except Exception as e:
+        alert('WARN', 'scoreboard', f"sim file not written ({e}) -> predictions unaffected")
         return None
 
 
@@ -2021,6 +2068,8 @@ def generate_todays_projections(target_date: str = None):
     print("\n[+] Commencing Parallel Matchup Simulations...")
     props_statuses = []   # W2: (matchup, props_status, http_status) per game
     matchup_rows = []     # W6: per player, new vs old matchup multiplier
+    scoreboard_rows = []  # R5: sim summary per player, team and game (ml/sim_scoreboard.py)
+    scoreboard_errors = []
     with ProcessPoolExecutor(max_workers=os.cpu_count()) as executor:
         futures = [executor.submit(process_live_game, game, odds_available, all_game_odds, odds_api_events, injured_normalized) for game in games]
         
@@ -2050,6 +2099,9 @@ def generate_todays_projections(target_date: str = None):
                 for p, dist in res['prop_dists'].items():
                     all_prop_distributions[p] = dist
                 matchup_rows.extend(res.get('matchup_rows', []))
+                scoreboard_rows.extend(res.get('scoreboard_rows') or [])
+                if res.get('scoreboard_error'):
+                    scoreboard_errors.append(res['scoreboard_error'])
                 for p, min_data in res['player_minutes'].items():
                     all_player_minutes[p] = min_data
             except Exception as e:
@@ -2061,6 +2113,7 @@ def generate_todays_projections(target_date: str = None):
     conn.close()
 
     write_matchup_log(matchup_rows, CURRENT_GAME_DATE)
+    write_scoreboard_file(scoreboard_rows, scoreboard_errors, CURRENT_GAME_DATE)
 
     # W2: how many games got props, and the credits left — one clear line each
     print("")
@@ -2226,7 +2279,8 @@ class TeeLogger:
             "[USAGE BOOST]",
             "[INJURY MATRIX]",
             "[SYNERGY COLLAPSE]",
-            "[PARLAY EXCLUDED]"
+            "[PARLAY EXCLUDED]",
+            "[SCOREBOARD]",       # R5: scheduled log only, so the predicts file is unchanged
         ]
 
     def write(self, message):

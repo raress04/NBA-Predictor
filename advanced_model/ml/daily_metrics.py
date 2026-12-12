@@ -347,6 +347,24 @@ def format_report(metrics: dict) -> str:
     return '\n'.join(lines)
 
 
+# ── R5 scoreboard ─────────────────────────────────────────────────────────────
+
+def _scoreboard(as_of: str):
+    """R5 (step 0 of Plans/SIMULATION_FIX_PLAN.md): every projection against the box score
+    (ml/sim_scoreboard.py). Returns (text lines, JSON dict). Never raises: a failure is a
+    WARN and the report above it stays as it is."""
+    try:
+        from ml.sim_scoreboard import scoreboard_report
+        return scoreboard_report(as_of)
+    except Exception as e:
+        try:
+            from utils.run_alerts import alert
+            alert('WARN', 'scoreboard', f"section failed ({e}) -> daily metrics unaffected")
+        except Exception:
+            print(f'[SCOREBOARD] section failed: {e}')
+        return [], {'error': str(e)}
+
+
 # ── Entrypoint ────────────────────────────────────────────────────────────────
 
 def main():
@@ -366,6 +384,11 @@ def main():
     as_of   = args.date or slate_date()
     metrics = compute_daily_metrics(as_of=as_of)
     report  = format_report(metrics)
+    # R5: the scoreboard comes after the existing report; the old text and JSON keys stay
+    sb_lines, sb_json = _scoreboard(as_of)
+    metrics['scoreboard'] = sb_json
+    if sb_lines:
+        report = report + '\n' + '\n'.join(sb_lines)
 
     if args.json:
         print(json.dumps(metrics, indent=2))
