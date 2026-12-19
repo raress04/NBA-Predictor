@@ -6,7 +6,8 @@ Skips game_ids already present in the DB.
 NOTE: Preseason games (game id 001, before Oct 20, 2026) are included in the DB. Only
 some readers leave them out: get_expected_lineup (by the regular-season start date),
 evaluate_returning_player and league_avg_rating. The form windows leave them out (and
-All-Star 003 and Cup-final 006 games) only when settings.FORM_GAME_FILTER is 'on' (W7).
+All-Star 003, playoff 004 and play-in 005 games) only when settings.FORM_GAME_FILTER is
+'on' (W7; the kept types are settings.FORM_GAME_TYPES).
 Do not delete preseason rows.
 """
 import sys

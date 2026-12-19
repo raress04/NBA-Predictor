@@ -1899,7 +1899,8 @@ def worker_pool(max_workers=None):
                                initializer=_init_worker, initargs=(CURRENT_GAME_DATE,))
 
 
-FORM_TYPE_NAMES = {'001': 'preseason', '003': 'All-Star', '006': 'Cup final'}
+FORM_TYPE_NAMES = {'001': 'preseason', '003': 'All-Star', '004': 'playoffs', '005': 'play-in',
+                   '006': 'Cup final'}
 
 
 def form_window_report(players, team_ids, game_date, limit=15, db_path=None):
@@ -1909,7 +1910,7 @@ def form_window_report(players, team_ids, game_date, limit=15, db_path=None):
     in the last year. Prints one [FORM] line (scheduled log only). Read-only; never raises.
     Returns the counts."""
     try:
-        keep = set(getattr(settings, 'FORM_GAME_TYPES', ('002', '004', '005')))
+        keep = set(getattr(settings, 'FORM_GAME_TYPES', ('002', '006')))
         mode = getattr(settings, 'FORM_GAME_FILTER', 'off')
         names, teams = sorted(set(players)), sorted({int(t) for t in team_ids})
         since = (datetime.strptime(game_date[:10], '%Y-%m-%d') - timedelta(days=365)).strftime('%Y-%m-%d')
@@ -1943,7 +1944,7 @@ def form_window_report(players, team_ids, game_date, limit=15, db_path=None):
         kinds = ', '.join(f"{FORM_TYPE_NAMES.get(t, t)} {n}" for t, n in sorted(counts.items())) or 'none'
         action = 'filtered' if mode == 'on' else 'still counted (switch off)'
         print(f"[FORM] W7 filter {mode}: {p_hit} of {len(names)} simulated players and {t_hit} of "
-              f"{len(teams)} teams have non-competitive games in their last {limit} "
+              f"{len(teams)} teams have skipped game types in their last {limit} "
               f"(player-games: {kinds}) -> {action}")
         return {'players': p_hit, 'teams': t_hit, 'player_games': counts, 'mode': mode}
     except Exception as e:

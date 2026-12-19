@@ -78,7 +78,7 @@ def get_connection():
 def form_games_sql(column: str = 'game_id') -> str:
     """W7 (Plans/SIMULATION_FIX_PLAN.md step 1): SQL condition that keeps only the game
     types in settings.FORM_GAME_TYPES in a form window, e.g.
-    " AND substr(game_id, 1, 3) IN ('002', '004', '005')". Empty when FORM_GAME_FILTER is
+    " AND substr(game_id, 1, 3) IN ('002', '006')". Empty when FORM_GAME_FILTER is
     'off' (old behaviour). Read at call time; goes inside the window query, before its LIMIT,
     so a filtered window reaches further back instead of holding fewer games."""
     if getattr(settings, 'FORM_GAME_FILTER', 'off') != 'on':

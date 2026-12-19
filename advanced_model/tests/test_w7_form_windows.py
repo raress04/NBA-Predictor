@@ -2,13 +2,14 @@
 tests/test_w7_form_windows.py
 =============================
 W7 (step 1 of Plans/SIMULATION_FIX_PLAN.md): with FORM_GAME_FILTER 'on', only regular
-season (002), playoff (004) and play-in (005) games count in the form windows; preseason
-(001), All-Star (003) and Cup-final (006) games are skipped and the window reaches further
-back. With 'off' (default) everything is as before.
+season (002) and NBA Cup final (006) games count in the form windows; preseason (001),
+All-Star (003), playoff (004) and play-in (005) games are skipped and the window reaches
+further back (owner 19.12). 'on' is the default since the Dec 19 run; with 'off'
+everything is as before.
 
-Two made-up databases under tmp_path: "clean" holds only 002/004/005 games, "dirty" holds the
-same plus 001, 003 and 006 games inside the windows. With the switch on, every window on the
-dirty data must equal the window on the clean data. No real database or folder is used.
+Two made-up databases under tmp_path: "clean" holds only 002/006 games, "dirty" holds the
+same plus 001, 003, 004 and 005 games inside the windows. With the switch on, every window on
+the dirty data must equal the window on the clean data. No real database or folder is used.
 """
 import io
 import os
@@ -28,7 +29,7 @@ from simulator import context_builder as cb
 from etl import live_ingestion as li
 from utils import run_alerts
 
-TEAM, OPP, CUP_OPP, PRE_OPP, ALL_STAR = 1, 2, 3, 50015, 99
+TEAM, OPP, PO_OPP, PRE_OPP, ALL_STAR = 1, 2, 3, 50015, 99
 SLATE = '2026-12-01'
 COLS = ('season, game_id, game_date, team_id, player_id, player_name, minutes, fgm, fga, fg3m, '
         'fg3a, ftm, fta, oreb, dreb, reb, ast, stl, blk, tov, pf, pts, plus_minus')
@@ -55,8 +56,8 @@ def _row(game_id, day, team, pid, name, k, scale=1):
 def _make_db(path, dirty):
     rows = []
     start = datetime(2026, 10, 20)
-    for k in range(20):                       # 18 regular season, 1 playoff, 1 play-in game
-        gid = {7: '0042600001', 12: '0052600001'}.get(k, f'00226{k:05d}')
+    for k in range(20):                       # 19 regular season games and the Cup final
+        gid = {7: '0062600001'}.get(k, f'00226{k:05d}')
         day = (start + timedelta(days=2 * k)).strftime('%Y-%m-%dT00:00:00')
         rows.append(_row(gid, day, TEAM, 10, 'Test Guard', k))
         if k >= 12:                           # missed most games: few competitive games
@@ -67,9 +68,10 @@ def _make_db(path, dirty):
             gid = f'00126{i:05d}'
             rows += [_row(gid, day, TEAM, 10, 'Test Guard', i, 3), _row(gid, day, TEAM, 11, 'Hurt Star', i, 3),
                      _row(gid, day, PRE_OPP, 40, 'Pre Opp', i, 3)]
-        gid, day = '0062600001', '2026-11-09T20:00:00'                                # Cup final
-        rows += [_row(gid, day, TEAM, 10, 'Test Guard', 1, 3), _row(gid, day, TEAM, 11, 'Hurt Star', 2, 3),
-                 _row(gid, day, CUP_OPP, 30, 'Cup Opp', 3, 3)]
+        for gid, day in (('0042600001', '2026-11-09T20:00:00'),                       # playoff
+                         ('0052600001', '2026-11-16T00:00:00')):                      # play-in
+            rows += [_row(gid, day, TEAM, 10, 'Test Guard', 1, 3), _row(gid, day, TEAM, 11, 'Hurt Star', 2, 3),
+                     _row(gid, day, PO_OPP, 30, 'Playoff Opp', 3, 3)]
         gid, day = '0032600001', '2026-11-22T00:00:00'                                # All-Star
         rows += [_row(gid, day, ALL_STAR, 10, 'Test Guard', 2, 3), _row(gid, day, ALL_STAR + 1, 50, 'Star Two', 2, 3)]
     c = sqlite3.connect(path)
@@ -119,9 +121,9 @@ def _run(name, db, mode, before_date, monkeypatch):
 @pytest.mark.parametrize('name', list(WINDOWS))
 def test_filtered_window_equals_the_clean_window(name, before_date, dbs, monkeypatch):
     clean_off = _run(name, dbs['clean'], 'off', before_date, monkeypatch)
-    # playoff and play-in games count: the switch changes nothing on clean data
+    # the Cup final counts: the switch changes nothing on clean data
     assert _run(name, dbs['clean'], 'on', before_date, monkeypatch) == clean_off
-    # the switch removes exactly the preseason, All-Star and Cup-final games
+    # the switch removes exactly the preseason, All-Star, playoff and play-in games
     assert _run(name, dbs['dirty'], 'on', before_date, monkeypatch) == clean_off
     # and those games really were inside the old windows
     assert _run(name, dbs['dirty'], 'off', before_date, monkeypatch) != clean_off
@@ -130,9 +132,9 @@ def test_filtered_window_equals_the_clean_window(name, before_date, dbs, monkeyp
 def test_window_reaches_back_instead_of_shrinking(dbs, monkeypatch):
     m = _run('player matrix', dbs['dirty'], 'on', None, monkeypatch)
     assert m['_n_games'] == 15
-    # Hurt Star has only 8 competitive games: his window holds those 8 (was 8 + 3 filtered)
+    # Hurt Star has only 8 counted games: his window holds those 8 (was 8 + 4 filtered)
     assert _run('player matrix, few games', dbs['dirty'], 'on', None, monkeypatch)['_n_games'] == 8
-    assert _run('player matrix, few games', dbs['dirty'], 'off', None, monkeypatch)['_n_games'] == 11
+    assert _run('player matrix, few games', dbs['dirty'], 'off', None, monkeypatch)['_n_games'] == 12
 
 
 def test_rookie_with_only_preseason_games_keeps_the_old_window(tmp_path, monkeypatch):
@@ -158,19 +160,23 @@ def test_form_games_sql(monkeypatch):
     monkeypatch.setattr(settings, 'FORM_GAME_FILTER', 'off')
     assert cb.form_games_sql() == ''
     monkeypatch.setattr(settings, 'FORM_GAME_FILTER', 'on')
-    assert cb.form_games_sql() == " AND substr(game_id, 1, 3) IN ('002', '004', '005')"
-    assert cb.form_games_sql('b.game_id') == " AND substr(b.game_id, 1, 3) IN ('002', '004', '005')"
+    assert cb.form_games_sql() == " AND substr(game_id, 1, 3) IN ('002', '006')"
+    assert cb.form_games_sql('b.game_id') == " AND substr(b.game_id, 1, 3) IN ('002', '006')"
     for bad in [(), ('2',), ('002', "1'; DROP"), (2,)]:
         monkeypatch.setattr(settings, 'FORM_GAME_TYPES', bad)
         with pytest.raises(ValueError):
             cb.form_games_sql()
 
 
-def test_default_is_off_and_bad_value_refused():
+def test_default_is_on_and_bad_value_refused():
     with open(os.path.join(MODEL_DIR, 'config', 'settings.py'), encoding='utf-8') as f:
         src = f.read()
-    assert "FORM_GAME_FILTER = os.environ.get('FORM_GAME_FILTER', 'off')" in src
-    assert "FORM_GAME_TYPES = ('002', '004', '005')" in src
+    assert "FORM_GAME_FILTER = os.environ.get('FORM_GAME_FILTER', 'on')" in src
+    env = {**os.environ, 'FORM_GAME_FILTER': 'off', 'PYTHONPATH': MODEL_DIR}   # the rollback still works
+    r = subprocess.run([sys.executable, '-c', 'import config.settings as s; print(s.FORM_GAME_FILTER)'],
+                       cwd=MODEL_DIR, env=env, capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.strip() == 'off'
+    assert "FORM_GAME_TYPES = ('002', '006')" in src
     env = {**os.environ, 'FORM_GAME_FILTER': 'maybe', 'PYTHONPATH': MODEL_DIR}
     r = subprocess.run([sys.executable, '-c', 'import config.settings'], cwd=MODEL_DIR, env=env,
                        capture_output=True, text=True)
@@ -181,10 +187,11 @@ def test_form_report_counts_the_old_windows(dbs, monkeypatch, capsys):
     monkeypatch.setattr(settings, 'FORM_GAME_FILTER', 'off')
     res = li.form_window_report(['Test Guard', 'Hurt Star', 'Opp Guy'], [TEAM, OPP], SLATE,
                                 db_path=dbs['dirty'])
-    assert res == {'players': 2, 'teams': 1, 'player_games': {'001': 2, '003': 1, '006': 2}, 'mode': 'off'}
-    assert ('[FORM] W7 filter off: 2 of 3 simulated players and 1 of 2 teams have non-competitive games '
-            'in their last 15 (player-games: preseason 2, All-Star 1, Cup final 2) -> still counted '
-            '(switch off)') in capsys.readouterr().out
+    assert res == {'players': 2, 'teams': 1, 'player_games': {'001': 2, '003': 1, '004': 2, '005': 2},
+                   'mode': 'off'}
+    assert ('[FORM] W7 filter off: 2 of 3 simulated players and 1 of 2 teams have skipped game types '
+            'in their last 15 (player-games: preseason 2, All-Star 1, playoffs 2, play-in 2) -> still '
+            'counted (switch off)') in capsys.readouterr().out
     monkeypatch.setattr(settings, 'FORM_GAME_FILTER', 'on')
     li.form_window_report(['Test Guard'], [TEAM], SLATE, db_path=dbs['dirty'])
     assert capsys.readouterr().out.rstrip().endswith('-> filtered')

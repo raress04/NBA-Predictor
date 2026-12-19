@@ -246,14 +246,16 @@ ROSTER_MAX_AGE_DAYS = 7
 # The last-15-game windows (player form, team pace, efficiency, rebounds, roles, usage) and
 # the hit-rate windows:
 #   off : old behaviour, every game in box_scores counts (preseason 001, All-Star 003,
-#         NBA Cup final 006 included)
+#         playoffs 004, play-in 005, NBA Cup final 006 included)
 #   on  : only the game types in FORM_GAME_TYPES count; the window reaches further back
-FORM_GAME_FILTER = os.environ.get('FORM_GAME_FILTER', 'off').strip().lower()
+#         (default since the Dec 19 run, owner 19.12; rollback: set the default to 'off')
+FORM_GAME_FILTER = os.environ.get('FORM_GAME_FILTER', 'on').strip().lower()
 if FORM_GAME_FILTER not in ('off', 'on'):
     raise ValueError(f"FORM_GAME_FILTER must be 'off' or 'on', got {FORM_GAME_FILTER!r}")
-# 002 regular season, 004 playoffs, 005 play-in. The Cup final (006) is left out, like in
-# official season stats.
-FORM_GAME_TYPES = ('002', '004', '005')
+# 002 regular season, 006 NBA Cup final (owner 19.12: it counts). Left out: preseason 001,
+# All-Star 003, playoffs 004 and play-in 005 (owner 19.12: playoffs are a different game;
+# the play-in is treated like the playoffs).
+FORM_GAME_TYPES = ('002', '006')
 
 # ── R35: who counts as "missing" in the injury matrix (Plans/R35_INJURY_MATRIX_AUDIT.md) ──
 # The missing list feeds the synergy-collapse rule (3+ stars or starters missing -> no picks)
