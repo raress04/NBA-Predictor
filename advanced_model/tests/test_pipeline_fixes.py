@@ -229,6 +229,7 @@ class TestDailyMetricsOut(unittest.TestCase):
                  unittest.mock.patch.object(dm, 'compute_daily_metrics', return_value={}), \
                  unittest.mock.patch.object(dm, 'format_report', return_value='REPORT TEXT'), \
                  unittest.mock.patch.object(dm, '_scoreboard', return_value=([], {})), \
+                 unittest.mock.patch.object(dm, '_shadow_r28', return_value=([], {})), \
                  unittest.mock.patch('builtins.print'):
                 dm.main()
             with open(out, encoding='utf-8') as f:

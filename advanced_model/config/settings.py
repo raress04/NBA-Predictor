@@ -257,6 +257,30 @@ if FORM_GAME_FILTER not in ('off', 'on'):
 # the play-in is treated like the playoffs).
 FORM_GAME_TYPES = ('002', '006')
 
+# ── R28: opponent defence counted once (Plans/R28_DEFENCE_FIT_AUDIT.md, plan step 3) ──
+# Two multipliers scale every shooter's 2P% and 3P%: the opponent's team defence
+# (get_team_efficiency, clamp 0.93-1.07) and the Synergy matchup multiplier.
+#   legacy : old behaviour, both at full strength
+#   fitted : team multiplier ** b (b from config/team_defence_params.json, written by
+#            scripts/fit_team_defence.py) and Synergy multiplier ** DEFENCE_SYNERGY_WEIGHT
+#            (0, owner 19.12: choice A; the W6 matchup log still writes the raw value)
+# If the params file cannot be read, the run uses legacy and writes an [ALERT WARN] line.
+DEFENCE_MODEL = os.environ.get('DEFENCE_MODEL', 'legacy').strip().lower()
+if DEFENCE_MODEL not in ('legacy', 'fitted'):
+    raise ValueError(f"DEFENCE_MODEL must be 'legacy' or 'fitted', got {DEFENCE_MODEL!r}")
+DEFENCE_SYNERGY_WEIGHT = 0.0
+DEFENCE_PARAMS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'team_defence_params.json')
+# R28 shadow track: every live game is simulated a second time with the other defence
+# (same seed), the real gates run on it without saving, and the result goes to
+# logs/<month>/shadow_r28/ (files only, never the database).
+#   auto : only while DEFENCE_MODEL is fitted (the track is then Synergy on, the old defence)
+#   on   : always (with legacy live, the track is the fitted defence). Default from the
+#          Dec 19 re-run (owner 19.12: the fitted defence picks in shadow next to the live engine)
+#   off  : never
+DEFENCE_SHADOW = os.environ.get('DEFENCE_SHADOW', 'on').strip().lower()
+if DEFENCE_SHADOW not in ('auto', 'on', 'off'):
+    raise ValueError(f"DEFENCE_SHADOW must be 'auto', 'on' or 'off', got {DEFENCE_SHADOW!r}")
+
 # ── R35: who counts as "missing" in the injury matrix (Plans/R35_INJURY_MATRIX_AUDIT.md) ──
 # The missing list feeds the synergy-collapse rule (3+ stars or starters missing -> no picks)
 # and the fitted shooting adjustment. Live runs only; replays keep the old rule.

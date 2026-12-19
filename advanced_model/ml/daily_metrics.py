@@ -365,6 +365,21 @@ def _scoreboard(as_of: str):
         return [], {'error': str(e)}
 
 
+def _shadow_r28(as_of: str):
+    """R28 shadow track (Plans/R28_DEFENCE_FIT_AUDIT.md): live picks against the other
+    defence's picks (ml/shadow_r28.py). Read-only. Never raises: a failure is a WARN."""
+    try:
+        from ml.shadow_r28 import shadow_report
+        return shadow_report(as_of)
+    except Exception as e:
+        try:
+            from utils.run_alerts import alert
+            alert('WARN', 'shadow_r28', f"section failed ({e}) -> daily metrics unaffected")
+        except Exception:
+            print(f'[SHADOW R28] section failed: {e}')
+        return [], {'error': str(e)}
+
+
 # ── Entrypoint ────────────────────────────────────────────────────────────────
 
 def main():
@@ -389,6 +404,12 @@ def main():
     metrics['scoreboard'] = sb_json
     if sb_lines:
         report = report + '\n' + '\n'.join(sb_lines)
+    # R28: the shadow track's section comes after the scoreboard
+    sh_lines, sh_json = _shadow_r28(as_of)
+    if sh_json:   # nothing at all until the track has written a file
+        metrics['shadow_r28'] = sh_json
+    if sh_lines:
+        report = report + '\n' + '\n'.join(sh_lines)
 
     if args.json:
         print(json.dumps(metrics, indent=2))

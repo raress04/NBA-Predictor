@@ -973,6 +973,8 @@ def process_hist_game(game, target_date, injured_normalized, n_sims: int = 5000,
     from simulator.markov_engine import MarkovSimulator
     from simulator.matrix_builder import get_player_stats_matrix, get_team_pace, get_team_efficiency, get_team_rebound_efficiency
     from simulator.synergy_tracker import compute_matchup_multiplier
+    from simulator import defence_model
+    hist_def = defence_model.resolve()   # R28: replays follow settings.DEFENCE_MODEL as live runs do
 
     output_buffer = io.StringIO()
     payload = {'game_logs': ''}
@@ -1018,6 +1020,7 @@ def process_hist_game(game, target_date, injured_normalized, n_sims: int = 5000,
                     modifier = compute_matchup_multiplier(hp, away_team_full, as_of=target_date)
                     if modifier != 1.0:
                         print(f"  [Synergy] {hp} vs {away_team_full}: {modifier:.3f}x Offense Modifier")
+                    modifier = defence_model.synergy_factor(modifier, hist_def)   # R28: legacy = unchanged
                     matrix['fg2_pct'] *= modifier
                     matrix['fg3_pct'] *= modifier
                     matrix = adjust_player_matrix(matrix, hp, home_team['teamId'], conn, target_date, home_b2b)
@@ -1031,6 +1034,7 @@ def process_hist_game(game, target_date, injured_normalized, n_sims: int = 5000,
                     modifier = compute_matchup_multiplier(ap, home_team_full, as_of=target_date)
                     if modifier != 1.0:
                         print(f"  [Synergy] {ap} vs {home_team_full}: {modifier:.3f}x Offense Modifier")
+                    modifier = defence_model.synergy_factor(modifier, hist_def)   # R28: legacy = unchanged
                     matrix['fg2_pct'] *= modifier
                     matrix['fg3_pct'] *= modifier
                     matrix = adjust_player_matrix(matrix, ap, away_team['teamId'], conn, target_date, away_b2b)
@@ -1061,15 +1065,17 @@ def process_hist_game(game, target_date, injured_normalized, n_sims: int = 5000,
             print(f"  ⚡ [TEAM RATINGS] {home_team['teamTricode']}: OffRtg {home_eff.get('off_rtg', 112):.1f} | DefRtg {home_eff.get('def_rtg', 112):.1f}")
             print(f"  ⚡ [TEAM RATINGS] {away_team['teamTricode']}: OffRtg {away_eff.get('off_rtg', 112):.1f} | DefRtg {away_eff.get('def_rtg', 112):.1f}")
 
-            # Apply defensive efficiency
+            # Apply defensive efficiency (R28: legacy in full, fitted def_multiplier ** b)
+            _home_faces = defence_model.team_factor(away_eff['def_multiplier'], hist_def)
+            _away_faces = defence_model.team_factor(home_eff['def_multiplier'], hist_def)
             for player in home_matrix:
-                home_matrix[player]['fg2_pct'] *= away_eff['def_multiplier']
-                home_matrix[player]['fg3_pct'] *= away_eff['def_multiplier']
+                home_matrix[player]['fg2_pct'] *= _home_faces
+                home_matrix[player]['fg3_pct'] *= _home_faces
                 if 'avg_reb' in home_matrix[player]:
                     home_matrix[player]['avg_reb'] *= away_reb_eff['rebound_modifier']
             for player in away_matrix:
-                away_matrix[player]['fg2_pct'] *= home_eff['def_multiplier']
-                away_matrix[player]['fg3_pct'] *= home_eff['def_multiplier']
+                away_matrix[player]['fg2_pct'] *= _away_faces
+                away_matrix[player]['fg3_pct'] *= _away_faces
                 if 'avg_reb' in away_matrix[player]:
                     away_matrix[player]['avg_reb'] *= home_reb_eff['rebound_modifier']
 
@@ -1332,8 +1338,13 @@ def generate_historical_projections(target_date: str):
 
 
 
-def process_live_game(game, odds_available, all_game_odds, odds_api_events, injured_normalized):
+def process_live_game(game, odds_available, all_game_odds, odds_api_events, injured_normalized,
+                      defence=None):
+    """defence: (live variant, shadow variant or None) from simulator.defence_model, made once
+    by the main process (R28). None: resolved here from settings, without alerts."""
     import io, contextlib, time
+    import random as _random
+    from simulator import defence_model
     from simulator.markov_engine import MarkovSimulator
     from simulator.matrix_builder import get_player_stats_matrix, get_team_pace, get_team_efficiency, get_team_rebound_efficiency
     from simulator.synergy_tracker import compute_matchup_multiplier
@@ -1357,14 +1368,21 @@ def process_live_game(game, odds_available, all_game_odds, odds_api_events, inju
         'props_http_status': None,
         'scoreboard_rows': [],     # R5: sim summary rows (ml/sim_scoreboard.py)
         'scoreboard_error': None,
+        'shadow': None,            # R28 shadow track: the other defence (files only)
+        'shadow_error': None,
     }
+    if defence is None:
+        _live_def = defence_model.resolve()
+        defence = (_live_def, defence_model.shadow_cfg(_live_def))
+    live_def, shadow_def = defence
 
     with contextlib.redirect_stdout(output_buffer), contextlib.redirect_stderr(output_buffer):
         conn = get_connection()
         try:
             home_team = game['homeTeam']
             away_team = game['awayTeam']
-            
+            syn_raw = {}   # R28: raw Synergy multiplier per player (for the shadow track)
+
             matchup_str = f"{away_team['teamCity']} {away_team['teamName']} @ {home_team['teamCity']} {home_team['teamName']}"
             print(f"\n{'='*60}")
             print(f" MATCHUP: {matchup_str}")
@@ -1418,8 +1436,12 @@ def process_live_game(game, odds_available, all_game_odds, odds_api_events, inju
                 try:
                     matrix = get_player_stats_matrix(hp, limit=15, current_team_id=home_team['teamId'])
                     modifier = _live_matchup(hp, away_team_full, 'home', payload)
+                    syn_raw[hp] = modifier
                     if modifier != 1.0:
-                        print(f"  [Synergy] {hp} vs {away_team_full}: {modifier:.3f}x Offense Modifier")
+                        print(f"  [Synergy] {hp} vs {away_team_full}: {modifier:.3f}x Offense Modifier"
+                              + ('' if live_def['model'] == 'legacy' else
+                                 f" (R28: applied x{defence_model.synergy_factor(modifier, live_def):.3f})"))
+                    modifier = defence_model.synergy_factor(modifier, live_def)   # R28: legacy = unchanged
                     matrix['fg2_pct'] *= modifier
                     matrix['fg3_pct'] *= modifier
                     # Returning-player + B2B adjustments (Step 2)
@@ -1432,8 +1454,12 @@ def process_live_game(game, odds_available, all_game_odds, odds_api_events, inju
                 try:
                     matrix = get_player_stats_matrix(ap, limit=15, current_team_id=away_team['teamId'])
                     modifier = _live_matchup(ap, home_team_full, 'away', payload)
+                    syn_raw[ap] = modifier
                     if modifier != 1.0:
-                        print(f"  [Synergy] {ap} vs {home_team_full}: {modifier:.3f}x Offense Modifier")
+                        print(f"  [Synergy] {ap} vs {home_team_full}: {modifier:.3f}x Offense Modifier"
+                              + ('' if live_def['model'] == 'legacy' else
+                                 f" (R28: applied x{defence_model.synergy_factor(modifier, live_def):.3f})"))
+                    modifier = defence_model.synergy_factor(modifier, live_def)   # R28: legacy = unchanged
                     matrix['fg2_pct'] *= modifier
                     matrix['fg3_pct'] *= modifier
                     # Returning-player + B2B adjustments (Step 2)
@@ -1477,14 +1503,21 @@ def process_live_game(game, odds_available, all_game_odds, odds_api_events, inju
 
             # Apply opponent's defensive efficiency to each team's shooting
             # If opponent has def_multiplier 0.94 (elite defense), our FG% gets scaled down 6%
+            # R28: legacy applies it in full (unchanged); fitted applies def_multiplier ** b
+            _home_faces = defence_model.team_factor(away_eff['def_multiplier'], live_def)
+            _away_faces = defence_model.team_factor(home_eff['def_multiplier'], live_def)
+            if live_def['model'] != 'legacy':
+                print(f"  [DEFENCE] {home_team['teamTricode']} shooters x{_home_faces:.4f} "
+                      f"(team x{away_eff['def_multiplier']:.4f}), {away_team['teamTricode']} shooters "
+                      f"x{_away_faces:.4f} (team x{home_eff['def_multiplier']:.4f})")
             for player in home_matrix:
-                home_matrix[player]['fg2_pct'] *= away_eff['def_multiplier']
-                home_matrix[player]['fg3_pct'] *= away_eff['def_multiplier']
+                home_matrix[player]['fg2_pct'] *= _home_faces
+                home_matrix[player]['fg3_pct'] *= _home_faces
                 if 'avg_reb' in home_matrix[player]:
                     home_matrix[player]['avg_reb'] *= away_reb_eff['rebound_modifier']
             for player in away_matrix:
-                away_matrix[player]['fg2_pct'] *= home_eff['def_multiplier']
-                away_matrix[player]['fg3_pct'] *= home_eff['def_multiplier']
+                away_matrix[player]['fg2_pct'] *= _away_faces
+                away_matrix[player]['fg3_pct'] *= _away_faces
                 if 'avg_reb' in away_matrix[player]:
                     away_matrix[player]['avg_reb'] *= home_reb_eff['rebound_modifier']
 
@@ -1531,6 +1564,12 @@ def process_live_game(game, odds_available, all_game_odds, odds_api_events, inju
 
             # 4. Feed the expected rosters into the Markov Simulator
             engine = MarkovSimulator(home_matrix, away_matrix, is_fast_pace=is_fast_pace)
+            # R28: with the fitted defence or a shadow track, the live sims and the shadow sims
+            # use the same seed per game, so their difference is the defence, not dice luck.
+            # Legacy without a track draws as before (no seed).
+            game_seed = f"{CURRENT_GAME_DATE}|{away_team['teamTricode']}@{home_team['teamTricode']}"
+            if live_def['model'] != 'legacy' or shadow_def is not None:
+                _random.seed(game_seed)
             # ── Start Monte Carlo Simulations ──────────────
             simulations = 5000
             aggregate_home_score = 0
@@ -1751,6 +1790,38 @@ def process_live_game(game, odds_available, all_game_odds, odds_api_events, inju
                     props=game_props, total_line=_sb_total)
             except Exception as _sb_e:
                 payload['scoreboard_error'] = f"{matchup_str}: {_sb_e}"
+
+            # ── R28 shadow track: the same game with the other defence, same seed. Files only;
+            # the random state is put back, so nothing above or below changes. A failure only
+            # costs the track (WARN in the main process). ──
+            if shadow_def is not None:
+                try:
+                    from ml.sim_scoreboard import sim_rows
+                    sh_home, sh_away = defence_model.shadow_matrices(
+                        home_matrix, away_matrix, syn_raw, away_eff['def_multiplier'],
+                        home_eff['def_multiplier'], live_def, shadow_def)
+                    sh_tracker, sh_home_scores, sh_away_scores = defence_model.simulate(
+                        sh_home, sh_away, is_fast_pace, expected_pace, simulations, game_seed)
+                    _sh_total = None
+                    if event_id and event_id in all_game_odds:
+                        _sh_total = (all_game_odds[event_id].get('totals') or {}).get('total')
+                    payload['shadow'] = {
+                        'variant': shadow_def['model'],
+                        'prop_dists': sh_tracker,
+                        'score_dists': {'home': sh_home_scores, 'away': sh_away_scores},
+                        'avg_home': sum(sh_home_scores) / simulations,
+                        'avg_away': sum(sh_away_scores) / simulations,
+                        'rows': sim_rows(
+                            matchup_str, home_team['teamTricode'], away_team['teamTricode'],
+                            sh_home_scores, sh_away_scores, sh_tracker,
+                            {**{p: home_team['teamTricode'] for p in home_matrix},
+                             **{p: away_team['teamTricode'] for p in away_matrix}},
+                            minutes={p: m.get('min_mean') for p, m in {**home_matrix, **away_matrix}.items()},
+                            props=game_props, total_line=_sh_total),
+                    }
+                except Exception as _sh_e:
+                    payload['shadow'] = None
+                    payload['shadow_error'] = f"{matchup_str}: {_sh_e}"
 
             # ── Issue 3 Fix: Skip unstable games from parlay pool ──────
             # If either team has a synergy collapse (3+ missing starters), the game is too
@@ -2179,6 +2250,17 @@ def generate_todays_projections(target_date: str = None):
     event_id_map = {}              # event_id -> game info for display
 
 
+    # R28: the defence variant, decided once here (an unreadable params file is a WARN and
+    # the night runs legacy), and the shadow track's variant (None = no track)
+    from simulator import defence_model
+    live_def = defence_model.resolve()
+    if live_def['warn']:
+        alert('WARN', 'defence', live_def['warn'])
+    shadow_def = defence_model.shadow_cfg(live_def)
+    print(defence_model.header_line(live_def))
+    shadow = {'sim_results': [], 'prop_dists': {}, 'score_dists': {}, 'rows': [], 'errors': [],
+              'games': 0}
+
     # Run in parallel
     _warm_synergy(game_date=CURRENT_GAME_DATE)
     ensure_rerun_schema()   # W1: columns exist before the workers write projections
@@ -2188,7 +2270,8 @@ def generate_todays_projections(target_date: str = None):
     scoreboard_rows = []  # R5: sim summary per player, team and game (ml/sim_scoreboard.py)
     scoreboard_errors = []
     with worker_pool() as executor:   # R33: workers get the slate date
-        futures = [executor.submit(process_live_game, game, odds_available, all_game_odds, odds_api_events, injured_normalized) for game in games]
+        futures = [executor.submit(process_live_game, game, odds_available, all_game_odds, odds_api_events,
+                                   injured_normalized, (live_def, shadow_def)) for game in games]
         
         for future in as_completed(futures):
             try:
@@ -2221,6 +2304,20 @@ def generate_todays_projections(target_date: str = None):
                     scoreboard_errors.append(res['scoreboard_error'])
                 for p, min_data in res['player_minutes'].items():
                     all_player_minutes[p] = min_data
+                # R28 shadow track: same merge as live (an excluded game gives no candidates)
+                if res.get('shadow_error'):
+                    shadow['errors'].append(res['shadow_error'])
+                sh = res.get('shadow')
+                if sh:
+                    shadow['games'] += 1
+                    shadow['rows'].extend(sh['rows'])
+                    if res['sim_results']:
+                        shadow['sim_results'].append({**res['sim_results'], 'avg_home': sh['avg_home'],
+                                                      'avg_away': sh['avg_away']})
+                    if not res.get('excluded'):
+                        shadow['prop_dists'].update(sh['prop_dists'])
+                        if res['event_id']:
+                            shadow['score_dists'][res['event_id']] = sh['score_dists']
             except Exception as e:
                 print(f"[-] Error parsing game from thread: {e}")
                 import traceback
@@ -2243,6 +2340,7 @@ def generate_todays_projections(target_date: str = None):
     # ══════════════════════════════════════════════════════════════
     #  PARLAY GENERATION — After ALL simulations are complete
     # ══════════════════════════════════════════════════════════════
+    all_historical_rates, parlays = None, None   # R28: the shadow track reuses both
     if odds_available and all_game_odds and all_score_distributions:
         print("\n" + "=" * 60)
         print("  🎯 GENERATING OPTIMAL PARLAYS...")
@@ -2378,6 +2476,15 @@ def generate_todays_projections(target_date: str = None):
         print("\n[!] No matched events found for parlay generation.")
         print(f"    Odds events: {list(all_game_odds.keys())[:3]}")
         print(f"    Sims collected for: {list(all_score_distributions.keys())[:3]}")
+
+    # R28 shadow track: the real gates on the other defence's sims, nothing saved; two files
+    # in logs/<month>/shadow_r28/. Never raises: a failure is a WARN, tonight's picks stand.
+    if shadow_def is not None:
+        from ml.shadow_r28 import run_track
+        run_track(CURRENT_GAME_DATE, live_def, shadow_def, shadow, parlays,
+                  all_game_odds=all_game_odds, all_player_props=all_player_props,
+                  all_historical_rates=all_historical_rates, all_player_minutes=all_player_minutes,
+                  n_games=len(games))
     if not all_sim_results:
         alert('ERROR', 'live_ingestion', f"0 of {len(games)} games simulated -> no predictions tonight")
         return 'failed'
@@ -2402,6 +2509,8 @@ class TeeLogger:
             "[PARLAY EXCLUDED]",
             "[SCOREBOARD]",       # R5: scheduled log only, so the predicts file is unchanged
             "[FORM]",             # W7: same
+            "[DEFENCE]",          # R28: same
+            "[SHADOW R28]",       # R28 shadow track: same
         ]
 
     def write(self, message):

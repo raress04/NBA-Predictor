@@ -92,14 +92,15 @@ def sim_rows(matchup, home, away, home_scores, away_scores, prop_tracker, team_o
     return rows
 
 
-def sim_file_path(game_date: str, base_dir: str = None) -> str:
+def sim_file_path(game_date: str, base_dir: str = None, folder: str = 'scoreboard') -> str:
+    """folder: 'scoreboard' (the live run) or 'shadow_r28' (R28 shadow track, ml/shadow_r28.py)."""
     month = datetime.strptime(game_date[:10], '%Y-%m-%d').strftime('%B').lower()
-    return os.path.join(base_dir or MODEL_DIR, 'logs', month, 'scoreboard', f'sim_{game_date[:10]}.csv')
+    return os.path.join(base_dir or MODEL_DIR, 'logs', month, folder, f'sim_{game_date[:10]}.csv')
 
 
-def read_sim_file(game_date: str, base_dir: str = None):
+def read_sim_file(game_date: str, base_dir: str = None, folder: str = 'scoreboard'):
     """The sim file's rows as dicts (strings), or None when there is no file."""
-    path = sim_file_path(game_date, base_dir)
+    path = sim_file_path(game_date, base_dir, folder)
     if not os.path.exists(path):
         return None
     with open(path, newline='', encoding='utf-8') as f:
@@ -232,13 +233,15 @@ def _f(x):
     return None if x is None or x == '' else float(x)
 
 
-def grade_night(game_date: str, box_day: dict, base_dir: str = None):
+def grade_night(game_date: str, box_day: dict, base_dir: str = None, folder: str = 'scoreboard'):
     """Errors of one night, or None when the night has no projections. Lists, not means,
     so windows can pool them: team (sim - real per team-game), total (sim - real per game),
     vs_market (sim total - market line), market (line - real), props {stat: [sim mean - actual]},
     inside [0/1 per prop with a line]."""
     from utils.box_actuals import ActualsIndex, actual_for
-    sim = read_sim_file(game_date, base_dir)
+    sim = read_sim_file(game_date, base_dir, folder)
+    if sim is None and folder != 'scoreboard':
+        return None   # R28 shadow track: no predicts-file fallback
     if sim is not None:
         source = 'sim_file'
         games = {}

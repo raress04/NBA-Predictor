@@ -257,6 +257,7 @@ def _run_daily_metrics(tmp_path, scoreboard):
          unittest.mock.patch.object(dm, 'compute_daily_metrics', return_value={'as_of': NIGHT}), \
          unittest.mock.patch.object(dm, 'format_report', return_value='OLD REPORT'), \
          unittest.mock.patch.object(sb, 'scoreboard_report', scoreboard), \
+         unittest.mock.patch.object(dm, '_shadow_r28', return_value=([], {})), \
          unittest.mock.patch('builtins.print'):
         dm.main()
     with open(tmp_path / f'daily_metrics_{NIGHT}.json', encoding='utf-8') as f:
